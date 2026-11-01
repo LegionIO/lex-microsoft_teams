@@ -45,7 +45,7 @@ module Legion
                      trigger_words: %w[team details workspace]
 
           def get_team(team_id:, **)
-            response = graph_connection(**).get("teams/#{team_id}")
+            response = graph_connection(**).get("teams/#{URI.encode_uri_component(team_id.to_s)}")
             { result: response.body }
           end
 
@@ -69,7 +69,7 @@ module Legion
             params = { '$top' => top }
             params['$filter'] = filter if filter
             conn = graph_connection(**)
-            response = conn.get("teams/#{team_id}/members", params)
+            response = conn.get("teams/#{URI.encode_uri_component(team_id.to_s)}/members", params)
             body = response.body
 
             return { result: body } if max_pages <= 1

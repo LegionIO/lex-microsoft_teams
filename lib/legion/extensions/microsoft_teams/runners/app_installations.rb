@@ -47,7 +47,7 @@ module Legion
           def list_installed_apps_in_chat(chat_id:, expand: nil, **)
             params = {}
             params['$expand'] = expand if expand
-            response = graph_connection(**).get("chats/#{chat_id}/installedApps", params)
+            response = graph_connection(**).get("chats/#{URI.encode_uri_component(chat_id.to_s)}/installedApps", params)
             { result: response.body }
           end
 
@@ -64,7 +64,7 @@ module Legion
 
           def install_app_for_user(app_id:, user_id: 'me', **)
             payload = {
-              'teamsApp@odata.bind' => "https://graph.microsoft.com/v1.0/appCatalogs/teamsApps/#{app_id}"
+              'teamsApp@odata.bind' => "https://graph.microsoft.com/v1.0/appCatalogs/teamsApps/#{URI.encode_uri_component(app_id.to_s)}"
             }
             response = graph_connection(**).post("#{user_path(user_id)}/teamwork/installedApps", payload)
             { result: response.body }
@@ -82,7 +82,7 @@ module Legion
 
           def uninstall_app_for_user(installation_id:, user_id: 'me', **)
             response = graph_connection(**).delete(
-              "#{user_path(user_id)}/teamwork/installedApps/#{installation_id}"
+              "#{user_path(user_id)}/teamwork/installedApps/#{URI.encode_uri_component(installation_id.to_s)}"
             )
             { result: response.body }
           end

@@ -4,81 +4,57 @@ require 'spec_helper'
 
 RSpec.describe Legion::Extensions::MicrosoftTeams::Runners::Transcripts do
   let(:runner) { Object.new.extend(described_class) }
-  let(:graph_conn) { instance_double(Faraday::Connection) }
-
-  before do
-    allow(runner).to receive(:graph_connection).and_return(graph_conn)
-  end
-
-  describe '#list_transcripts' do
-    it 'lists transcripts for a meeting' do
-      response = instance_double(Faraday::Response,
-                                 body: { 'value' => [{ 'id' => 't1', 'createdDateTime' => '2026-03-15T12:00:00Z' }] })
-      allow(graph_conn).to receive(:get)
-        .with('users/u1/onlineMeetings/m1/transcripts', { '$top' => 50 })
-        .and_return(response)
-
-      result = runner.list_transcripts(user_id: 'u1', meeting_id: 'm1')
-      expect(result[:result]['value'].first['id']).to eq('t1')
+  let(:requests) { [] }
+  let(:responses) { [] }
+  let(:connection) do
+    Faraday.new(url: 'https://graph.microsoft.com/v1.0') do |faraday|
+      faraday.response :json, content_type: /json/
+      faraday.adapter :test do |stub|
+        stub.get(%r{\A/v1\.0/}) do |env|
+          requests << env
+          responses.shift || raise('Unexpected Graph request')
+        end
+      end
     end
   end
 
-  describe '#get_transcript' do
-    it 'retrieves transcript metadata' do
-      response = instance_double(Faraday::Response, body: { 'id' => 't1', 'createdDateTime' => '2026-03-15T12:00:00Z' })
-      allow(graph_conn).to receive(:get)
-        .with('users/u1/onlineMeetings/m1/transcripts/t1')
-        .and_return(response)
+  before { allow(runner).to receive(:graph_connection).and_return(connection) }
 
-      result = runner.get_transcript(user_id: 'u1', meeting_id: 'm1', transcript_id: 't1')
-      expect(result[:result]['id']).to eq('t1')
-    end
+  it 'preserves full VTT bytes without truncation or JSON decoding' do
+    transcript = "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\n<v Alice>#{'long transcript ' * 1000}\n"
+    responses << [200, { 'Content-Type' => 'text/vtt' }, transcript]
+    expect(runner.get_transcript_content(user_id: 'u1', meeting_id: 'm1', transcript_id: 't1'))
+      .to include(success: true, status: 200, result: transcript)
+    expect(requests.first.request_headers['Accept']).to eq('text/vtt')
   end
 
-  describe '#get_transcript_content' do
-    it 'retrieves transcript content as VTT by default' do
-      vtt_body = "WEBVTT\n\n00:00:00.000 --> 00:00:05.000\nHello everyone"
-      response = instance_double(Faraday::Response, body: vtt_body)
-      allow(graph_conn).to receive(:get) do |_path, _params, &block|
-        req = double('request', headers: {})
-        block&.call(req)
-        response
-      end
+  it 'preserves binary DOCX data with its distinct representation' do
+    document = "PK\x03\x04\x00\xFF".b
+    content_type = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+    responses << [200, { 'Content-Type' => content_type }, document]
+    expect(runner.get_transcript_content(user_id: 'u1', meeting_id: 'm1', transcript_id: 't1', format: :docx))
+      .to include(success: true, result: document)
+    expect(requests.first.request_headers['Accept']).to eq(content_type)
+  end
 
-      result = runner.get_transcript_content(user_id: 'u1', meeting_id: 'm1', transcript_id: 't1')
-      expect(result[:result]).to include('WEBVTT')
-    end
+  it 'reports a later HTTP failure without discarding the successfully acquired page or resume cursor' do
+    next_link = 'https://graph.microsoft.com/v1.0/users/u1/onlineMeetings/m1/transcripts?$skiptoken=opaque%2Btoken%3D'
+    responses << [200, { 'Content-Type' => 'application/json' }, Legion::JSON.dump({ 'value' => [{ 'id' => 't1' }], '@odata.nextLink' => next_link })]
+    responses << [403, { 'Content-Type' => 'application/json' }, Legion::JSON.dump({ 'error' => { 'code' => 'Forbidden' } })]
+    expect(runner.list_transcripts(user_id: 'u1', meeting_id: 'm1', max_pages: 3))
+      .to include(success: false, partial: true, status: 403, result: { 'value' => [{ 'id' => 't1' }], '@odata.nextLink' => next_link })
+    expect(requests.last.params['$skiptoken']).to eq('opaque+token=')
+  end
 
-    it 'sets Accept header to text/vtt for default format' do
-      response = instance_double(Faraday::Response, body: 'vtt content')
-      headers = {}
-      allow(graph_conn).to receive(:get) do |_path, _params, &block|
-        req = double('request', headers: headers)
-        block&.call(req)
-        response
-      end
+  it 'does not report a transcript-shaped error response as successful content' do
+    responses << [403, { 'Content-Type' => 'text/vtt' }, "WEBVTT\nnot authorized"]
+    expect(runner.get_transcript_content(user_id: 'u1', meeting_id: 'm1', transcript_id: 't1')).to include(success: false, status: 403)
+  end
 
-      runner.get_transcript_content(user_id: 'u1', meeting_id: 'm1', transcript_id: 't1')
-      expect(headers['Accept']).to eq('text/vtt')
-    end
-
-    it 'sets Accept header for docx format' do
-      response = instance_double(Faraday::Response, body: 'binary-docx-content')
-      headers = {}
-      allow(graph_conn).to receive(:get) do |_path, _params, &block|
-        req = double('request', headers: headers)
-        block&.call(req)
-        response
-      end
-
-      runner.get_transcript_content(user_id: 'u1', meeting_id: 'm1', transcript_id: 't1', format: :docx)
-      expect(headers['Accept']).to eq('application/vnd.openxmlformats-officedocument.wordprocessingml.document')
-    end
-
-    it 'raises KeyError for unknown format' do
-      expect do
-        runner.get_transcript_content(user_id: 'u1', meeting_id: 'm1', transcript_id: 't1', format: :pdf)
-      end.to raise_error(KeyError)
-    end
+  it 'rejects unsupported representations before sending a request' do
+    expect do
+      runner.get_transcript_content(user_id: 'u1', meeting_id: 'm1', transcript_id: 't1', format: :pdf)
+    end.to raise_error(KeyError)
+    expect(requests).to eq([])
   end
 end

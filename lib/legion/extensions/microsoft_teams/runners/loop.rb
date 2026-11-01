@@ -29,9 +29,9 @@ module Legion
             filename = "#{filename}.loop" unless filename.end_with?('.loop')
 
             path = if folder_path.nil? || folder_path.empty?
-                     "users/#{user_id}/drive/root:/#{filename}:/content"
+                     "users/#{URI.encode_uri_component(user_id.to_s)}/drive/root:/#{filename}:/content"
                    else
-                     "users/#{user_id}/drive/root:/#{folder_path}/#{filename}:/content"
+                     "users/#{URI.encode_uri_component(user_id.to_s)}/drive/root:/#{folder_path}/#{filename}:/content"
                    end
 
             response = graph_connection(**).put(path, '', 'Content-Type' => 'application/octet-stream')
@@ -76,7 +76,7 @@ module Legion
             attachments = loop_attachment(component_url: component_url, **)[:result]
             content     = body_text.empty? ? '<p></p>' : "<p>#{body_text}</p>"
             payload     = { body: { contentType: 'html', content: content }, attachments: attachments }
-            response    = graph_connection(**).post("chats/#{chat_id}/messages", payload)
+            response    = graph_connection(**).post("chats/#{URI.encode_uri_component(chat_id.to_s)}/messages", payload)
             { result: response.body }
           end
 
@@ -92,7 +92,9 @@ module Legion
             content     = body_text.empty? ? '<p></p>' : "<p>#{body_text}</p>"
             payload     = { body: { contentType: 'html', content: content }, attachments: attachments }
             payload[:subject] = subject if subject
-            response = graph_connection(**).post("teams/#{team_id}/channels/#{channel_id}/messages", payload)
+            response = graph_connection(**).post(
+              "teams/#{URI.encode_uri_component(team_id.to_s)}/channels/#{URI.encode_uri_component(channel_id.to_s)}/messages", payload
+            )
             { result: response.body }
           end
 

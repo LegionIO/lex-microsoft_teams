@@ -24,8 +24,8 @@ module Legion
                      trigger_words: %w[insights summary ai]
 
           def list_meeting_ai_insights(meeting_id:, user_id: 'me', **)
-            response = graph_connection(**).get("#{user_path(user_id)}/onlineMeetings/#{meeting_id}/aiInsights")
-            { result: response.body }
+            response = graph_connection(**).get("#{user_path(user_id)}/onlineMeetings/#{URI.encode_uri_component(meeting_id.to_s)}/aiInsights")
+            { result: response.body, success: response.success?, status: response.status }
           end
 
           definition :get_meeting_ai_insight,
@@ -40,7 +40,8 @@ module Legion
                      trigger_words: %w[insight details]
 
           def get_meeting_ai_insight(meeting_id:, insight_id:, user_id: 'me', **)
-            response = graph_connection(**).get("#{user_path(user_id)}/onlineMeetings/#{meeting_id}/aiInsights/#{insight_id}")
+            meeting_path = "#{user_path(user_id)}/onlineMeetings/#{URI.encode_uri_component(meeting_id.to_s)}"
+            response = graph_connection(**).get("#{meeting_path}/aiInsights/#{URI.encode_uri_component(insight_id.to_s)}")
             { result: response.body }
           end
 
@@ -54,7 +55,7 @@ module Legion
                      trigger_words: %w[recordings recorded]
 
           def list_meeting_recordings(meeting_id:, user_id: 'me', **)
-            response = graph_connection(**).get("#{user_path(user_id)}/onlineMeetings/#{meeting_id}/recordings")
+            response = graph_connection(**).get("#{user_path(user_id)}/onlineMeetings/#{URI.encode_uri_component(meeting_id.to_s)}/recordings")
             { result: response.body }
           end
 
@@ -70,7 +71,8 @@ module Legion
                      trigger_words: %w[recording download]
 
           def get_meeting_recording(meeting_id:, recording_id:, user_id: 'me', **)
-            response = graph_connection(**).get("#{user_path(user_id)}/onlineMeetings/#{meeting_id}/recordings/#{recording_id}")
+            meeting_path = "#{user_path(user_id)}/onlineMeetings/#{URI.encode_uri_component(meeting_id.to_s)}"
+            response = graph_connection(**).get("#{meeting_path}/recordings/#{URI.encode_uri_component(recording_id.to_s)}")
             { result: response.body }
           end
 
@@ -97,7 +99,7 @@ module Legion
                      trigger_words: %w[callrecord record]
 
           def get_call_record(call_id:, **)
-            response = graph_connection(**).get("communications/callRecords/#{call_id}")
+            response = graph_connection(**).get("communications/callRecords/#{URI.encode_uri_component(call_id.to_s)}")
             { result: response.body }
           end
 

@@ -32,7 +32,7 @@ module Legion
             params = {}
             params['$filter'] = filter if filter
             params['$select'] = select if select
-            response = graph_connection(**).get("teams/#{team_id}/channels", params)
+            response = graph_connection(**).get("teams/#{URI.encode_uri_component(team_id.to_s)}/channels", params)
             { result: response.body }
           end
 
@@ -48,7 +48,7 @@ module Legion
                      trigger_words: %w[channel details]
 
           def get_channel(team_id:, channel_id:, **)
-            response = graph_connection(**).get("teams/#{team_id}/channels/#{channel_id}")
+            response = graph_connection(**).get("teams/#{URI.encode_uri_component(team_id.to_s)}/channels/#{URI.encode_uri_component(channel_id.to_s)}")
             { result: response.body }
           end
 
@@ -66,7 +66,7 @@ module Legion
           def create_channel(team_id:, display_name:, description: nil, membership_type: 'standard', **)
             payload = { displayName: display_name, membershipType: membership_type }
             payload[:description] = description if description
-            response = graph_connection(**).post("teams/#{team_id}/channels", payload)
+            response = graph_connection(**).post("teams/#{URI.encode_uri_component(team_id.to_s)}/channels", payload)
             { result: response.body }
           end
 
@@ -85,7 +85,8 @@ module Legion
             payload = {}
             payload[:displayName] = display_name if display_name
             payload[:description] = description if description
-            response = graph_connection(**).patch("teams/#{team_id}/channels/#{channel_id}", payload)
+            response = graph_connection(**).patch("teams/#{URI.encode_uri_component(team_id.to_s)}/channels/#{URI.encode_uri_component(channel_id.to_s)}",
+                                                  payload)
             { result: response.body }
           end
 
@@ -101,7 +102,7 @@ module Legion
                      trigger_words: %w[delete remove]
 
           def delete_channel(team_id:, channel_id:, **)
-            response = graph_connection(**).delete("teams/#{team_id}/channels/#{channel_id}")
+            response = graph_connection(**).delete("teams/#{URI.encode_uri_component(team_id.to_s)}/channels/#{URI.encode_uri_component(channel_id.to_s)}")
             { result: response.body }
           end
 
@@ -117,7 +118,7 @@ module Legion
                      trigger_words: %w[members roster]
 
           def list_channel_members(team_id:, channel_id:, **)
-            response = graph_connection(**).get("teams/#{team_id}/channels/#{channel_id}/members")
+            response = graph_connection(**).get("teams/#{URI.encode_uri_component(team_id.to_s)}/channels/#{URI.encode_uri_component(channel_id.to_s)}/members")
             { result: response.body }
           end
 
