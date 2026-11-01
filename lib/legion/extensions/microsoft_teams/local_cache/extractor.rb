@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'time'
+require 'base64'
 require_relative 'sstable_reader'
 require_relative 'record_parser'
 
@@ -27,7 +28,15 @@ module Legion
             :thread_topic,    # channel/chat name
             :client_msg_id,   # unique client message ID
             :content_hash,    # dedup hash from Teams
-            :message_id
+            :message_id,
+            :parent_message_id,
+            :reply_chain_id,
+            :edited_time,
+            :deleted_time,
+            :deleted,
+            :source_sequence,
+            :source_record_key,
+            :raw_source
           )
 
           DEFAULT_PATH = File.expand_path(
@@ -35,14 +44,6 @@ module Legion
             'Microsoft/MSTeams/EBWebView/WV2Profile_tfw/IndexedDB/' \
             'https_teams.microsoft.com_0.indexeddb.leveldb'
           ).freeze
-
-          SKIP_MESSAGE_TYPES = %w[
-            ThreadActivity/AddMember
-            ThreadActivity/DeleteMember
-            ThreadActivity/TopicUpdate
-            Event/Call
-            RichText/Media_CallRecording
-          ].freeze
 
           def initialize(db_path: DEFAULT_PATH)
             @db_path = db_path
@@ -63,15 +64,28 @@ module Legion
             raise "Teams cache not found at #{@db_path}" unless available?
 
             messages = []
-            seen_hashes = Set.new
+            seen_hashes = {}
 
             each_ldb_file do |path|
+              if File.extname(path) == '.log'
+                messages << Message.new(
+                  source_record_key: "wal:#{File.basename(path)}",
+                  raw_source:        { format: 'unsupported_leveldb_wal', leveldb_record_base64: Base64.strict_encode64(File.binread(path)) }
+                )
+                next
+              end
               reader = SSTableReader.new(path)
-              reader.each_entry do |_key, value|
+              reader.each_entry do |key, value|
+                @source_sequence = key.bytesize >= 8 ? key.byteslice(-8, 8).unpack1('Q<') >> 8 : nil
+                source_key = key.bytesize >= 8 ? key.byteslice(0, key.bytesize - 8) : key
+                @source_record_key = Base64.strict_encode64(source_key)
+                @source_record = Base64.strict_encode64(value)
+                @message_ordinal = 0
                 extract_from_record(value, messages, seen_hashes)
               end
             rescue StandardError => e
-              warn "LocalCache: error reading #{File.basename(path)}: #{e.class} — #{e.message}"
+              log.warn("LocalCache: error reading #{File.basename(path)}: #{e.class} — #{e.message}")
+              raise
             end
 
             messages = apply_filters(messages, since: since, channels: channels,
@@ -125,7 +139,7 @@ module Legion
             lm = parsed[:last_message]
             fields = parsed[:fields]
 
-            return if lm.empty? || lm['content'].nil? || lm['content'].empty?
+            return if lm.empty?
 
             add_message(messages, seen_hashes,
                         content:       lm['content'],
@@ -138,18 +152,21 @@ module Legion
                         thread_topic:  fields['topicThreadTopic'] || fields['topic'],
                         client_msg_id: lm['clientmessageid'] || lm['clientMessageId'],
                         content_hash:  lm['contentHash'] || lm['contenthash'],
-                        message_id:    lm['id'])
+                        message_id:    lm['id'],
+                        raw_fields:    lm)
           end
 
           # Extract individual messages from a messageMap record.
           # These contain multiple messages in a reply chain.
           def extract_message_map(strings, messages, seen_hashes)
             conversation_id = nil
+            reply_chain_id = nil
             i = 0
 
             # Read header
             while i < strings.length && strings[i] != 'messageMap'
               conversation_id = strings[i + 1] if strings[i] == 'conversationId'
+              reply_chain_id = strings[i + 1] if strings[i] == 'replyChainId'
               i += 1
             end
 
@@ -159,17 +176,23 @@ module Legion
 
             # Parse individual messages. Each message block contains content, sender, etc.
             # New messages are delimited by 'dedupeKey' fields.
-            current_msg = {}
+            current_msg = { 'replyChainId' => reply_chain_id }
             while i < strings.length
               field = strings[i]
 
-              if field == 'dedupeKey' && current_msg.key?('content')
+              if field == 'dedupeKey' && current_msg.key?('dedupeKey')
                 flush_map_entry(current_msg, conversation_id, messages, seen_hashes)
-                current_msg = {}
+                current_msg = { 'replyChainId' => reply_chain_id }
               end
 
               if RecordParser::BOOLEAN_FIELDS.include?(field)
-                i += 1
+                value = strings[i + 1]
+                if [true, false].include?(value)
+                  current_msg[field] = value
+                  i += 2
+                else
+                  i += 1
+                end
                 next
               end
 
@@ -187,12 +210,10 @@ module Legion
               end
             end
 
-            flush_map_entry(current_msg, conversation_id, messages, seen_hashes) if current_msg.key?('content')
+            flush_map_entry(current_msg, conversation_id, messages, seen_hashes) if current_msg.keys.any? { |key| key != 'replyChainId' }
           end
 
           def flush_map_entry(msg, conversation_id, messages, seen_hashes)
-            return if msg['content'].nil? || msg['content'].empty?
-
             add_message(messages, seen_hashes,
                         content:       msg['content'],
                         sender:        msg['imdisplayname'] || msg['fromDisplayNameInToken'],
@@ -204,37 +225,56 @@ module Legion
                         thread_topic:  nil,
                         client_msg_id: msg['clientmessageid'] || msg['clientMessageId'],
                         content_hash:  msg['contentHash'] || msg['contenthash'],
-                        message_id:    msg['id'])
+                        message_id:    msg['id'],
+                        raw_fields:    msg)
           end
 
           def add_message(messages, seen_hashes, content:, sender:, sender_id:, msg_type:, # rubocop:disable Metrics/ParameterLists
                           compose_time:, thread_id:, thread_type:, thread_topic:,
-                          client_msg_id:, content_hash:, message_id:)
-            dedup_key = content_hash || content
-            return if seen_hashes.include?(dedup_key)
+                          client_msg_id:, content_hash:, message_id:, raw_fields: {})
+            @message_ordinal = (@message_ordinal || 0) + 1
+            record_key = [@source_record_key, @message_ordinal].compact.join(':')
+            native_id = message_id || client_msg_id || raw_fields['dedupeKey']
+            dedup_key = [thread_id, native_id || record_key]
+            previous = seen_hashes[dedup_key]
+            version = raw_fields['edittime'] || raw_fields['lastModifiedDateTime'] || compose_time || ''
+            return if previous && previous[:version] > version
+            return if previous && previous[:version] == version && previous[:sequence].to_i > @source_sequence.to_i
 
-            seen_hashes << dedup_key
-            return if SKIP_MESSAGE_TYPES.include?(msg_type)
-
-            messages << Message.new(
-              content:       content,
-              sender:        sender,
-              sender_id:     sender_id,
-              message_type:  msg_type,
-              content_type:  nil,
-              compose_time:  compose_time,
-              thread_id:     thread_id,
-              thread_type:   thread_type,
-              thread_topic:  thread_topic,
-              client_msg_id: client_msg_id,
-              content_hash:  content_hash,
-              message_id:    message_id
+            message = Message.new(
+              content:           content,
+              sender:            sender,
+              sender_id:         sender_id,
+              message_type:      msg_type,
+              content_type:      nil,
+              compose_time:      compose_time,
+              thread_id:         thread_id,
+              thread_type:       thread_type,
+              thread_topic:      thread_topic,
+              client_msg_id:     client_msg_id,
+              content_hash:      content_hash,
+              message_id:        message_id,
+              parent_message_id: raw_fields['parentMessageId'] || raw_fields['originalParentMessageId'],
+              reply_chain_id:    raw_fields['replyChainId'],
+              edited_time:       raw_fields['edittime'] || raw_fields['editTime'] || raw_fields['lastModifiedDateTime'],
+              deleted_time:      raw_fields['deletedDateTime'] || raw_fields['deletionTime'],
+              deleted:           raw_fields['isdeleted'],
+              source_sequence:   @source_sequence,
+              source_record_key: record_key,
+              raw_source:        { fields: raw_fields, leveldb_record_base64: @source_record }
             )
+            if previous
+              messages[previous[:index]] = message
+            else
+              messages << message
+            end
+            seen_hashes[dedup_key] = { index: previous ? previous[:index] : messages.length - 1, version: version, sequence: @source_sequence }
           end
 
           def apply_filters(messages, since:, channels:, senders:, skip_bots:)
             messages.select do |msg|
-              next false if since && msg.compose_time && Time.parse(msg.compose_time) < since
+              changed_at = msg.edited_time || msg.deleted_time || msg.compose_time
+              next false if since && changed_at && Time.parse(changed_at) < since
               next false if channels&.none? { |c| msg.thread_topic&.downcase&.include?(c.downcase) }
               next false if senders&.none? { |s| msg.sender&.downcase&.include?(s.downcase) }
               next false if skip_bots && bot_message?(msg)

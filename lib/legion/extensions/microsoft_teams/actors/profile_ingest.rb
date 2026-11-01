@@ -22,7 +22,6 @@ module Legion
 
           def enabled?
             settings.dig(:profile_ingest, :enabled) &&
-              defined?(Legion::Extensions::Agentic::Memory::Trace::Runners::Traces) &&
               token_available?
           rescue StandardError => e
             handle_exception(e, level: :warn, operation: 'ProfileIngest#enabled?')

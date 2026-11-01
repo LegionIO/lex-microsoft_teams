@@ -55,6 +55,7 @@ module Legion
                                    lastL2MessageIdNotFromSelf parentId clientUpdateTime isMigrated chatSubType
                                    conversationId replyChainId latestDeliveryTime parentMessageVersion
                                    messageMap dedupeKey parentMessageId searchKey edittime skypeGuid
+                                   lastModifiedDateTime deletedDateTime deletionTime editTime tenantId
                                    isConversationLastMessage isConversationLastMessageSanitized
                                    originalNonLieMessage hasAnnotated messageSearchKey
                                  ]).freeze
@@ -72,19 +73,28 @@ module Legion
                                      isConversationLastMessageSanitized hasAnnotated
                                    ]).freeze
 
+          BOOLEAN_MARKERS = [0x54, 0x46].freeze
+
           # Extract ordered string array from a binary IDB value.
           def self.extract_strings(data)
             strings = []
             pos = 0
 
             while pos < data.bytesize
-              if data.getbyte(pos) == 0x22
-                str, new_pos = read_length_prefixed_string(data, pos + 1)
-                if str
-                  strings << str
-                  pos = new_pos
-                  next
+              unless data.getbyte(pos) == 0x22
+                pos += 1
+                next
+              end
+
+              str, new_pos = read_length_prefixed_string(data, pos + 1)
+              if str
+                strings << str
+                if BOOLEAN_FIELDS.include?(str) && BOOLEAN_MARKERS.include?(data.getbyte(new_pos))
+                  strings << (data.getbyte(new_pos) == 0x54)
+                  new_pos += 1
                 end
+                pos = new_pos
+                next
               end
               pos += 1
             end
@@ -139,7 +149,13 @@ module Legion
           end
 
           def self.consume_known_field(strings, idx, str, target)
-            return 1 if BOOLEAN_FIELDS.include?(str)
+            if BOOLEAN_FIELDS.include?(str)
+              value = strings[idx + 1]
+              return 1 unless [true, false].include?(value)
+
+              target[str] = value
+              return 2
+            end
             return 1 if idx + 1 >= strings.length
 
             value = strings[idx + 1]

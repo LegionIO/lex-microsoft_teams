@@ -35,7 +35,6 @@ require 'legion/extensions/microsoft_teams/runners/files'
 require 'legion/extensions/microsoft_teams/runners/conversations'
 
 # Helpers (bot)
-require 'legion/extensions/microsoft_teams/helpers/graph_cache'
 require 'legion/extensions/microsoft_teams/helpers/high_water_mark'
 require 'legion/extensions/microsoft_teams/helpers/prompt_resolver'
 require 'legion/extensions/microsoft_teams/helpers/trace_retriever'
@@ -134,10 +133,6 @@ module Legion
           observed_chat_poller: {
             enabled:  false,
             interval: 60
-          },
-          cache:                {
-            graph_ttl:   300,
-            members_ttl: 86_400
           },
           client:               {
             retry:            {
