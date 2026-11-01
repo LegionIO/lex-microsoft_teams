@@ -32,6 +32,7 @@ require 'legion/extensions/microsoft_teams/runners/meeting_artifacts'
 require 'legion/extensions/microsoft_teams/runners/call_events'
 require 'legion/extensions/microsoft_teams/runners/app_installations'
 require 'legion/extensions/microsoft_teams/runners/files'
+require 'legion/extensions/microsoft_teams/runners/conversations'
 
 # Helpers (bot)
 require 'legion/extensions/microsoft_teams/helpers/graph_cache'

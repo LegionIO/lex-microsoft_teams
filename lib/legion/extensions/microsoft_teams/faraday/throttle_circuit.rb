@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'faraday'
+require 'legion/cache/helper'
 require 'legion/extensions/microsoft_teams/errors'
 
 module Legion
@@ -8,6 +9,8 @@ module Legion
     module MicrosoftTeams
       module Faraday
         class ThrottleCircuit < ::Faraday::Middleware
+          include Legion::Cache::Helper
+
           CIRCUIT_KEY = 'microsoft_teams:graph:circuit:v1:global'
           DEFAULT_SOFT_PERCENTAGE = 0.8
           DEFAULT_SOFT_TTL = 60
@@ -54,7 +57,7 @@ module Legion
           def circuit_remaining
             return nil unless cache_available?
 
-            raw = Legion::Cache.get(CIRCUIT_KEY) # rubocop:disable Legion/HelperMigration/DirectCache
+            raw = cache_get(CIRCUIT_KEY)
             return nil unless raw
 
             expires_at = raw.to_f
@@ -120,13 +123,13 @@ module Legion
             return unless cache_available?
 
             expires_at = Time.now.to_f + ttl
-            Legion::Cache.set(CIRCUIT_KEY, expires_at.to_s, ttl: ttl, async: false) # rubocop:disable Legion/HelperMigration/DirectCache
+            cache_set(CIRCUIT_KEY, expires_at.to_s, ttl: ttl)
           rescue StandardError => e
             @logger&.debug("[throttle_circuit] set_circuit error: #{e.message}")
           end
 
           def cache_available?
-            defined?(Legion::Cache) && Legion::Cache.respond_to?(:get)
+            Legion::Cache.respond_to?(:connected?) && cache_connected?
           end
 
           def request_path(env)
