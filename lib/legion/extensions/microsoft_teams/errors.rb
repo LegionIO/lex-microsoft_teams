@@ -4,6 +4,18 @@ module Legion
   module Extensions
     module MicrosoftTeams
       module Errors
+        class PersistenceFailed < StandardError; end
+
+        class QueryFailure < StandardError
+          attr_reader :code, :resource_path
+
+          def initialize(code:, resource_path: nil)
+            @code = code
+            @resource_path = resource_path
+            super(code.to_s)
+          end
+        end
+
         # Raised when Microsoft Graph (or the Bot Framework) throttles the
         # caller and the retry policy has been exhausted, or when an actor
         # wants to surface a throttle event without retrying further.

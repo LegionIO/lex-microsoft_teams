@@ -5,6 +5,8 @@ require 'legion/extensions/microsoft_teams/version'
 require 'legion/extensions/microsoft_teams/errors'
 require 'legion/extensions/microsoft_teams/faraday/retry_after'
 require 'legion/extensions/microsoft_teams/helpers/throttle_aware'
+require 'legion/extensions/microsoft_teams/runners/identity_discovery'
+require 'legion/extensions/microsoft_teams/runners/storage'
 require 'legion/extensions/microsoft_teams/helpers/client'
 require 'legion/extensions/microsoft_teams/runners/auth'
 require 'legion/extensions/microsoft_teams/runners/teams'
@@ -66,6 +68,30 @@ module Legion
 
       def self.default_settings # rubocop:disable Metrics/MethodLength
         {
+          store:                {
+            enabled:            true,
+            response_ttl:       300,
+            members_ttl:        3600,
+            artifact_ttl:       3600,
+            cache_ttl:          60,
+            authorization_ttl:  300,
+            max_pages:          100,
+            page_size:          50,
+            conversation_limit: 50,
+            max_messages:       200
+          },
+          cache_ingest:         {
+            reader_key: nil,
+            tenant_id:  nil
+          },
+          bot:                  {
+            bot_id:        nil,
+            system_prompt: '',
+            llm:           {},
+            direct:        { system_prompt: nil },
+            observe:       { enabled: false, system_prompt: nil },
+            session:       { flush_threshold: 20, idle_timeout: 900, max_recent_messages: 5 }
+          },
           api_ingest:           {
             enabled:       true,
             interval:      3600,
@@ -96,7 +122,9 @@ module Legion
             enabled:               false,
             interval:              120,
             max_teams:             10,
-            max_channels_per_team: 5
+            max_channels_per_team: 5,
+            all_channels:          false,
+            store_traces:          false
           },
           direct_chat_poller:   {
             enabled:  false,
@@ -111,6 +139,13 @@ module Legion
             members_ttl: 86_400
           },
           client:               {
+            retry:            {
+              max_retries:    3,
+              max_wait:       60.0,
+              jitter:         0.2,
+              fallback_wait:  1.0,
+              retry_statuses: [429]
+            },
             throttle_circuit: {
               soft_percentage: 0.8,
               soft_ttl:        60,
@@ -123,6 +158,10 @@ module Legion
 
       def self.trigger_words
         %w[teams microsoft_teams microsoftteams microsoft-teams msteams ms-teams]
+      end
+
+      def self.data_required?
+        true
       end
 
       def self.remote_invocable?
