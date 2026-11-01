@@ -34,8 +34,11 @@ RSpec.describe Legion::Extensions::MicrosoftTeams::Helpers::SubscriptionRegistry
       expect(registry.list(owner_id: 'user1')).to be_empty
     end
 
-    it 'ignores non-existent subscriptions' do
-      expect { registry.unsubscribe(owner_id: 'user1', chat_id: 'nope') }.not_to raise_error
+    it 'does not let another owner delete a subscription' do
+      registry.subscribe(owner_id: 'user1', chat_id: 'chat-1', peer_name: 'Sarah')
+      registry.unsubscribe(owner_id: 'user2', chat_id: 'chat-1')
+
+      expect(registry.list(owner_id: 'user1')).to include(include(chat_id: 'chat-1', peer_name: 'Sarah'))
     end
   end
 
@@ -58,6 +61,13 @@ RSpec.describe Legion::Extensions::MicrosoftTeams::Helpers::SubscriptionRegistry
       subs = registry.list(owner_id: 'user1')
       expect(subs.first[:enabled]).to be false
     end
+
+    it 'does not let another owner pause a subscription' do
+      registry.subscribe(owner_id: 'user1', chat_id: 'chat-1', peer_name: 'Sarah')
+      registry.pause(owner_id: 'user2', chat_id: 'chat-1')
+
+      expect(registry.active_subscriptions).to include(include(owner_id: 'user1', chat_id: 'chat-1'))
+    end
   end
 
   describe '#resume' do
@@ -67,6 +77,15 @@ RSpec.describe Legion::Extensions::MicrosoftTeams::Helpers::SubscriptionRegistry
       registry.resume(owner_id: 'user1', chat_id: 'chat-1')
       subs = registry.list(owner_id: 'user1')
       expect(subs.first[:enabled]).to be true
+    end
+
+    it 'does not let another owner resume a paused subscription' do
+      registry.subscribe(owner_id: 'user1', chat_id: 'chat-1', peer_name: 'Sarah')
+      registry.pause(owner_id: 'user1', chat_id: 'chat-1')
+      registry.resume(owner_id: 'user2', chat_id: 'chat-1')
+
+      expect(registry.list(owner_id: 'user1')).to include(include(chat_id: 'chat-1', enabled: false))
+      expect(registry.active_subscriptions).to be_empty
     end
   end
 
