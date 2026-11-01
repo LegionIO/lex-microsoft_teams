@@ -8,6 +8,61 @@ Microsoft Teams integration for [LegionIO](https://github.com/LegionIO/LegionIO)
 gem install lex-microsoft_teams
 ```
 
+## Data-first retrieval
+
+Legion::Data is required. The extension's migrations/models store complete source responses, normalized conversations and messages, participants, artifacts, transcript cues, reader observations, pagination coverage and durable projection claims. Raw source persistence happens before optional Memory/Apollo processing; identical message text is not an identity key.
+
+Runners perform source operations and return Hashes. Actors schedule ingestion and publish persisted live events; helpers provide account lookup, cache access, prompts and session utilities. The shared Faraday read-store middleware gives existing Graph/Bot runners the same capture and read-through behavior.
+
+With the Legion runtime and its Data connection initialized:
+
+```ruby
+client = Legion::Extensions::MicrosoftTeams::Client.new(token: delegated_access_token)
+client.find_people(person: 'Travis')
+client.get_recent_conversation(person: 'Travis', scope: 'direct', limit: 50)
+client.get_recent_conversation(person: 'travis@example.com', scope: 'meeting', refresh: true)
+```
+
+The corresponding tools are `teams.find_people` and `teams.get_recent_conversation`. Scopes are `direct` (default), `group`, `meeting`, `channel` and `all`. Ambiguous names return candidates instead of choosing the first match. Results include source links, both speakers when available, parent/adjacent context, and explicit coverage. An incomplete scan is not reported as a definitive absence or latest conversation.
+
+Meeting selection is explicitly based on the latest **chat message**, not inferred speech. Full transcripts and parsed VTT cues are returned separately as meeting context. Attendance does not prove that someone spoke, and unresolved speaker identities remain unresolved. Binary/DOCX content is retained without pretending it has parsed VTT coverage.
+
+### Privacy and identity
+
+- Reader scopes include the accepted credential's tenant, account, application and permissions. A newly presented token must succeed upstream before it can unlock stored data; JWT claims alone are not proof.
+- Shared Entra identities use immutable tenant/object keys. Discovering Jeff through Bob's data creates/reuses Jeff's identity with no authentication timestamp and no access to Bob's corpus. Later verified Jeff authentication reuses that identity. Cross-account/provider linking must already be explicit.
+- Source observations and responses expire for serving purposes; raw records remain durable. Cache contains source-row IDs, not private response bodies. Every read rechecks database state; Cache outages do not erase source data.
+- A 401/403 invalidates reader access. Freshness is bounded by `authorization_ttl`; permission changes are observed when a source is refreshed, not through an invented real-time authorization guarantee.
+- Bot replies require persisted live source evidence matching the queued sender, content and destination. Historical imports never trigger replies. Memory context for a direct reply must have current source-version tags for authorized ordinary messages in that same conversation; edited, redacted, unversioned or unrelated traces are excluded.
+- Global Memory/Apollo projections require the matching authenticated process principal, including a fresh source recheck before publication. Source tags are lineage, not an access-control substitute.
+
+### Settings and failure behavior
+
+Settings live under `extensions.microsoft_teams`; all defaults are declared by `default_settings`.
+
+|Setting|Default|Purpose|
+|---|---:|---|
+|`store.enabled`|`true`|Capture and serve durable sources|
+|`store.response_ttl`|300|Response freshness, seconds|
+|`store.members_ttl`|3600|Membership response freshness ceiling|
+|`store.artifact_ttl`|3600|Artifact response freshness ceiling|
+|`store.authorization_ttl`|300|Upper bound on source authorization/freshness|
+|`store.cache_ttl`|60|Cached source-row ID lifetime|
+|`store.max_pages`|100|Bound pagination; report incomplete beyond this|
+|`store.page_size`|50|Graph page size|
+|`store.conversation_limit`|50|Maximum conversations in a scan|
+|`store.max_messages`|200|Maximum recent-message working set|
+|`cache_ingest.reader_key`|`nil`|Required explicit account scope for local imports|
+|`cache_ingest.tenant_id`|`nil`|Optional known tenant for local provenance|
+
+Response TTLs are capped by `authorization_ttl`; cached pages cannot renew their original authorization or directory coverage. `refresh: true` on natural retrieval bypasses response snapshots. The obsolete `cache.graph_ttl` and `cache.members_ttl` settings are replaced by `store`.
+
+Reads fail closed if source persistence is unavailable: ingestion cannot acknowledge the source or advance its projection. A successful upstream mutation remains successful even if local capture fails, with `source_persisted: false`; never resend it just to repair the database. Projection completion requires a downstream acknowledgment; failures and uncertain outcomes retain raw source data and consume their durable claim without automatic replay. An asynchronous Apollo acknowledgment means accepted publication, not completed downstream processing.
+
+Local imports require an explicit account-scoped reader key and retain native IDs/provenance without guessing Graph equivalence. Raw import does not authenticate that reader: global projection also requires a current verified reader bound to the process principal. Local cache actors remain disabled. Graph ingestion is outbound polling; subscription registration does not provide an inbound webhook receiver.
+
+Release these coordinated changes with `lex-identity-entra >= 0.7.0`, `legion-cache >= 1.4.2`, `legion-data >= 1.8.4`, and LegionIO 1.9.53's identity-binding and absorber-acknowledgment corrections. Publish the Entra dependency before this extension.
+
 ## Functions
 
 ### Auth
@@ -86,7 +141,7 @@ gem install lex-microsoft_teams
 - `local_cache_stats` — Get message count and date range stats from the local cache without extracting
 
 ### Cache Ingest
-- `ingest_cache` — Ingest messages from the local Teams cache into lex-memory as episodic traces; returns `{ stored:, skipped:, latest_time: }`
+- `ingest_cache` — Persist complete local Teams source messages before optional episodic projections; returns `result` with `stored`, `projected`, `skipped` and `latest_time`
 
 ### People
 - `get_profile` — Get Graph API profile for a user (default: `/me`)
@@ -129,35 +184,34 @@ gem install lex-microsoft_teams
 - `create_conversation` — Create a new bot conversation
 - `get_conversation_members` — List conversation members
 
-### AI Bot (v0.2.0)
-- `handle_message` — LLM-powered response loop for direct 1:1 bot chats (polls Graph API, replies via Graph or Bot Framework)
+### AI Bot
+- `handle_message` — Internal live-event response loop for verified, persisted direct-chat messages; Graph/Bot send operations remain available separately
 - `observe_message` — Conversation observer that extracts tasks, context, and relationship data from subscribed human chats (disabled by default, compliance-gated)
 
 **Actors:**
-- `CacheBulkIngest` — Once at startup: full local LevelDB cache ingest
-- `CacheSync` — Every 5min: incremental new-message ingest from local cache
-- `DirectChatPoller` — Every 5s: polls bot DM chats via Graph API, publishes to AMQP
-- `ObservedChatPoller` — Every 30s: polls subscribed conversations (compliance-gated, disabled by default)
+- `CacheBulkIngest` / `CacheSync` — Local LevelDB imports (disabled; manual imports require explicit account scope)
+- `DirectChatPoller` — Every 30s when enabled; baselines history before publishing subsequent live messages
+- `ObservedChatPoller` — Every 60s when enabled; subscribed conversations, separately compliance-gated
 - `MessageProcessor` — AMQP subscription actor, routes messages by mode
 - `AuthValidator` — Once at boot: validates and restores delegated tokens
 - `TokenRefresher` — Every 15min: keeps delegated tokens fresh
 - `ProfileIngest` — Once (5s delay): four-phase cognitive data pipeline after auth
-- `ApiIngest` — Every 30min: Graph API ingest with HWM dedup
-- `ChannelPoller` — Every 60s: polls joined team channels for new messages
-- `MeetingIngest` — Every 5min: polls online meetings, fetches transcripts and AI insights
-- `PresencePoller` — Every 60s: polls Graph API presence, logs changes
+- `ApiIngest` — Every 60min: durable Graph source ingestion before optional projections
+- `ChannelPoller` — Every 120s when enabled: persists latest channel messages; optional source-gated traces. `all_channels` defaults to `false` (prefer General); `store_traces` defaults to `false`.
+- `MeetingIngest` — Every 15min: meetings, transcripts and AI insights; revisits late artifacts
+- `PresencePoller` — Every 300s when enabled: persists Graph presence before change processing
 - `AbsorbMeeting` — Subscription: absorbs Teams meeting data via absorber framework
-- `IncrementalSync` — Every 15min: periodic re-sync with HWM dedup
+- `IncrementalSync` — Every 15min: periodic source refresh with durable version-aware projection claims
 
 **Helpers:**
 - `SessionManager` — Multi-turn LLM session lifecycle with lex-memory persistence
-- `PromptResolver` — Layered system prompt resolution (settings default -> mode -> per-conversation -> trace context)
+- `PromptResolver` — Settings/mode prompts, authenticated-owner preferences and authorized trace context; no inert per-conversation override layer
 - `HighWaterMark` — Per-chat message deduplication via legion-cache
 - `TokenCache` — In-memory OAuth token cache with pre-expiry refresh (app + delegated slots)
 - `SubscriptionRegistry` — Conversation observation subscriptions (in-memory + lex-memory)
 - `BrowserAuth` — Delegated OAuth orchestrator (PKCE, headless detection, browser launch)
 - `CallbackServer` — Ephemeral TCP server for OAuth redirect callback
-- `TraceRetriever` — Retrieves and formats memory traces as LLM context (2000-token budget, strength-ranked dedup)
+- `TraceRetriever` — Strength-ranked, source-authorized context restricted to the direct reply's conversation
 
 ### Delegated Authentication (v0.5.0)
 
@@ -183,7 +237,7 @@ Tokens are stored in Vault at a per-user path (`{USER}/microsoft_teams/delegated
 
 ## Standalone Client
 
-The `Client` class includes all runner modules (Auth, Teams, Chats, Messages, Channels, ChannelMessages, Subscriptions, AdaptiveCards, Bot, Presence, Meetings, Transcripts, LocalCache, CacheIngest, People, ProfileIngest, ApiIngest, AiInsights, Ownership).
+The `Client` includes the Graph/Bot runners, natural conversation retrieval, local imports, file/artifact APIs and ingestion operations. Initialize the Legion runtime's Data connection and extension migrations before using data-first retrieval.
 
 ```ruby
 client = Legion::Extensions::MicrosoftTeams::Client.new(
@@ -204,9 +258,9 @@ client.send_text(
   text: 'Hello from bot'
 )
 
-# Local cache (no credentials needed)
+# Local cache extraction does not authenticate the local account.
 client.local_cache_available?
-client.extract_local_messages(since: Time.now - 86_400)
+client.extract_local_messages(since: Time.now - 86_400, reader_key: 'local-account-scope')
 ```
 
 ## Requirements

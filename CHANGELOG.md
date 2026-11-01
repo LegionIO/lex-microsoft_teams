@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.7.0] - 2026-10-31
+### Added
+- Durable Legion::Data source storage for Graph responses, conversations, participants, messages, artifacts, transcript cues, reader authorization, coverage and projection claims. Full original payloads and transcript bytes are retained before optional Memory/Apollo derivation.
+- `teams.find_people` and `teams.get_recent_conversation` resolve accessible participants by name/email, return both sides of exchanges and thread context, and report ambiguity, incomplete pagination and meeting transcript coverage explicitly.
+- Shared discovered Entra subjects use tenant/object identity keys without authenticating those people or sharing a reader's private corpus.
+
+### Changed
+- Route tools, pollers, absorbers, local imports and outbound responses through the same source store; use Legion::Cache helpers for short-lived ID lookups and durable read-through when Cache is absent.
+- Require Legion::Data, lex-identity-entra 0.7.0 and legion-cache 1.4.2. Store settings replace the obsolete `cache.graph_ttl`/`cache.members_ttl` settings; local imports require an explicit account-scoped `cache_ingest.reader_key`.
+- Preserve native message/container identities, edits and tombstones instead of deduplicating identical text. Encode native IDs in Graph/Bot paths without rewriting continuation URLs.
+- Keep historical ingestion out of live bot dispatch; bind queued content, sender and destination to current persisted source evidence. Durable claims prevent duplicate sends or automatic replay of uncertain outcomes.
+- Restrict derived reply context to current, versioned ordinary messages in the same authorized direct conversation. Require matching process/account ownership for global projections and subscription/preference commands; use ambiguity-aware person resolution.
+- Keep scheduling in actors and source-backed projection orchestration in runners/absorbers. Count only acknowledged Memory/Apollo publications; finalize rejected/uncertain claims without automatic replay and preserve raw sources.
+
+### Fixed
+- Reject stale source snapshots without rolling back newer messages or resurrecting tombstones; do not certify channel completeness without reply coverage or renew directory coverage from cached pages.
+- Keep authorization expiry and source timestamps correct with the framework's database time conversion, and preserve ISO timestamps in normalized observation payloads.
+- Fail reads closed when source persistence fails; retain successful upstream mutations as successful but explicitly unpersisted rather than resending them.
+- Preserve unchanged rows during idempotent upserts instead of treating Sequel's no-change return value as a persistence failure.
+- Bind collection-derived projections to the current response generation, and enforce subscription ownership on pause, resume and deletion.
+- Match equivalent wire-encoded pagination URLs while preserving opaque cursor values and original next links; complete stored coverage only after all required pages are present.
+- Preserve failed HTTP outcomes in meeting/transcript lookups and retain acquired transcript pages with their resume cursor on later failure.
+- Require the published `rubocop-legion` 0.1.11 development tooling; retain framework-owned post-migration model loading rather than applying instance-helper rewrites inside model declarations.
+
 ## [0.6.54] - 2026-07-16
 ### Changed
 - **H4 preference convergence — deferred (awaiting OP3):** Investigated Teams `PromptResolver#preference_instructions_for` for H4 channel-agnostic advisory migration. Teams calls `Legion::LLM.chat` directly in `Bot#llm_respond`, bypassing the executor and advisory pipeline entirely. Removing the local `PreferenceProfile` injection now would silently drop partner-model preference context from every bot response. Removal is deferred until OP3 routes Teams through the executor (LegionIO/legion-gaia#40). Added TODO marker and deferral spec to document current behavior and migration acceptance criteria.
