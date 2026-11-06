@@ -1,3 +1,7 @@
+inherit_mode:
+  merge:
+    - Exclude
+
 inherit_gem:
   rubocop-legion: config/lex.yml
 
@@ -17,11 +21,26 @@ Legion/Extension/EveryActorRequiresTime:
 Legion/Extension/RunnerReturnHash:
   Enabled: false
 
-# This extension uses trace types (episodic, semantic, procedural) not LLM taxonomy types
-Legion/Llm/TaxonomyEnum:
-  Enabled: false
-  
 Metrics/CyclomaticComplexity:
   Max: 25
 Metrics/PerceivedComplexity:
   Max: 25
+
+# Core Extensions::Data#build runs migrations before requiring these model declarations.
+# Their class scope is not a runner/helper instance.
+Legion/Framework/EagerSequelModel:
+  Exclude:
+    - lib/legion/extensions/microsoft_teams/data/models/*.rb
+Legion/HelperMigration/DirectData:
+  Exclude:
+    - lib/legion/extensions/microsoft_teams/data/models/*.rb
+
+# This reminder cop does not inspect the filesystem; both migrations exist and run in specs.
+Legion/Extension/DataRequiredWithoutMigrations:
+  Exclude:
+    - lib/legion/extensions/microsoft_teams.rb
+
+# Schema declarations are one atomic migration, not application control-flow blocks.
+Metrics/BlockLength:
+  Exclude:
+    - lib/legion/extensions/microsoft_teams/data/migrations/*.rb

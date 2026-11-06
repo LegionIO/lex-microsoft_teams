@@ -17,7 +17,7 @@ unless defined?(Legion::Extensions::Mesh::Helpers::PreferenceProfile)
                 sources: [:defaults], resolved_at: Time.now }
             end
 
-            def preference_instructions(profile:) # rubocop:disable Lint/UnusedMethodArgument
+            def preference_instructions(**)
               nil
             end
           end
@@ -43,27 +43,17 @@ RSpec.describe Legion::Extensions::MicrosoftTeams::Helpers::PromptResolver do
 
   before do
     allow(resolver).to receive(:teams_settings).and_return(base_settings)
-    allow(resolver).to receive(:conversation_overrides).and_return(nil)
   end
 
   describe '#resolve_prompt' do
     it 'returns base prompt when mode has no override' do
-      expect(resolver.resolve_prompt(mode: :direct, conversation_id: '19:abc'))
+      expect(resolver.resolve_prompt(mode: :direct))
         .to eq('You are a helpful assistant.')
     end
 
     it 'returns mode prompt when set' do
-      expect(resolver.resolve_prompt(mode: :observe, conversation_id: '19:abc'))
+      expect(resolver.resolve_prompt(mode: :observe))
         .to eq('Extract action items. Return structured JSON.')
-    end
-
-    it 'appends per-conversation override' do
-      allow(resolver).to receive(:conversation_overrides).and_return(
-        { system_prompt_append: 'Be concise.' }
-      )
-      result = resolver.resolve_prompt(mode: :direct, conversation_id: '19:abc')
-      expect(result).to include('You are a helpful assistant.')
-      expect(result).to include('Be concise.')
     end
   end
 
@@ -76,17 +66,8 @@ RSpec.describe Legion::Extensions::MicrosoftTeams::Helpers::PromptResolver do
       }
     end
 
-    it 'returns base LLM config when no overrides' do
-      config = resolver.resolve_llm_config(mode: :direct, conversation_id: '19:abc')
-      expect(config[:intent]).to eq({ capability: :moderate })
-    end
-
-    it 'merges per-conversation LLM overrides' do
-      allow(resolver).to receive(:conversation_overrides).and_return(
-        { llm: { model: 'claude-haiku-4-5-20251001' } }
-      )
-      config = resolver.resolve_llm_config(mode: :direct, conversation_id: '19:abc')
-      expect(config[:model]).to eq('claude-haiku-4-5-20251001')
+    it 'returns the configured model capability' do
+      config = resolver.resolve_llm_config
       expect(config[:intent]).to eq({ capability: :moderate })
     end
   end
@@ -110,47 +91,19 @@ RSpec.describe Legion::Extensions::MicrosoftTeams::Helpers::PromptResolver do
         'Keep responses brief. Use formal language.'
       )
 
-      prompt = resolver.resolve_prompt(mode: :direct, conversation_id: '19:teams-chan', owner_id: 'u1')
+      prompt = resolver.resolve_prompt(mode: :direct, owner_id: 'u1')
       expect(prompt).to include('brief')
       expect(prompt).to include('formal')
-    end
-
-    it 'returns plain base prompt when owner_id absent — preference system skipped' do
-      # Documents that without owner_id (or when PreferenceProfile not loaded), the prompt
-      # is plain base text. This MUST NOT silently degrade if local injection is removed.
-      prompt = resolver.resolve_prompt(mode: :direct, conversation_id: '19:teams-chan')
-      expect(prompt).to be_a(String)
-      expect(prompt).not_to be_empty
     end
   end
 
   describe '#resolve_prompt with preferences' do
-    it 'appends preference instructions when owner_id provided' do
-      profile_mod = Legion::Extensions::Mesh::Helpers::PreferenceProfile
-      allow(profile_mod).to receive(:resolve).and_return(
-        { verbosity: :concise, tone: :formal, format: :structured, technical_depth: :moderate,
-          sources: [:explicit], resolved_at: Time.now }
-      )
-      allow(profile_mod).to receive(:preference_instructions).and_return(
-        'Keep responses brief and to the point. Use formal, professional language.'
-      )
-
-      prompt = resolver.resolve_prompt(mode: :direct, conversation_id: '19:abc', owner_id: 'user1')
-      expect(prompt).to include('brief')
-      expect(prompt).to include('formal')
-    end
-
-    it 'works without owner_id (backward compatible)' do
-      prompt = resolver.resolve_prompt(mode: :direct, conversation_id: '19:abc')
-      expect(prompt).to be_a(String)
-    end
-
     it 'handles PreferenceProfile errors gracefully' do
       profile_mod = Legion::Extensions::Mesh::Helpers::PreferenceProfile
       allow(profile_mod).to receive(:resolve).and_raise(StandardError, 'boom')
 
-      prompt = resolver.resolve_prompt(mode: :direct, conversation_id: '19:abc', owner_id: 'user1')
-      expect(prompt).to be_a(String)
+      prompt = resolver.resolve_prompt(mode: :direct, owner_id: 'user1')
+      expect(prompt).to eq('You are a helpful assistant.')
     end
   end
 end

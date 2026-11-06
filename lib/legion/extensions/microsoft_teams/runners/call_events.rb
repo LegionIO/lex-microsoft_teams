@@ -37,7 +37,7 @@ module Legion
             params['$expand'] = expand if expand
             params['$select'] = select if select
             conn = graph_connection(**)
-            response = conn.get("communications/callRecords/#{call_id}/sessions", params)
+            response = conn.get("communications/callRecords/#{URI.encode_uri_component(call_id.to_s)}/sessions", params)
             body = response.body
 
             return { result: body } if max_pages <= 1
@@ -74,7 +74,7 @@ module Legion
 
           def get_call_session(call_id:, session_id:, **)
             response = graph_connection(**).get(
-              "communications/callRecords/#{call_id}/sessions/#{session_id}"
+              "communications/callRecords/#{URI.encode_uri_component(call_id.to_s)}/sessions/#{URI.encode_uri_component(session_id.to_s)}"
             )
             { result: response.body }
           end
@@ -98,7 +98,7 @@ module Legion
             params = { '$top' => top }
             conn = graph_connection(**)
             response = conn.get(
-              "communications/callRecords/#{call_id}/sessions/#{session_id}/segments", params
+              "communications/callRecords/#{URI.encode_uri_component(call_id.to_s)}/sessions/#{URI.encode_uri_component(session_id.to_s)}/segments", params
             )
             body = response.body
 

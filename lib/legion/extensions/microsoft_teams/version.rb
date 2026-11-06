@@ -3,7 +3,7 @@
 module Legion
   module Extensions
     module MicrosoftTeams
-      VERSION = '0.6.54'
+      VERSION = '0.7.0'
     end
   end
 end

@@ -33,8 +33,12 @@ module Legion
             persist
           end
 
-          def unsubscribe(owner_id:, chat_id:) # rubocop:disable Lint/UnusedMethodArgument
-            @mutex.synchronize { @subscriptions.delete(chat_id) }
+          def unsubscribe(owner_id:, chat_id:)
+            @mutex.synchronize do
+              return unless @subscriptions[chat_id]&.fetch(:owner_id) == owner_id
+
+              @subscriptions.delete(chat_id)
+            end
             persist
           end
 
@@ -45,16 +49,20 @@ module Legion
             end
           end
 
-          def pause(owner_id:, chat_id:) # rubocop:disable Lint/UnusedMethodArgument
+          def pause(owner_id:, chat_id:)
             @mutex.synchronize do
-              @subscriptions[chat_id][:enabled] = false if @subscriptions.key?(chat_id)
+              return unless @subscriptions[chat_id]&.fetch(:owner_id) == owner_id
+
+              @subscriptions[chat_id][:enabled] = false
             end
             persist
           end
 
-          def resume(owner_id:, chat_id:) # rubocop:disable Lint/UnusedMethodArgument
+          def resume(owner_id:, chat_id:)
             @mutex.synchronize do
-              @subscriptions[chat_id][:enabled] = true if @subscriptions.key?(chat_id)
+              return unless @subscriptions[chat_id]&.fetch(:owner_id) == owner_id
+
+              @subscriptions[chat_id][:enabled] = true
             end
             persist
           end

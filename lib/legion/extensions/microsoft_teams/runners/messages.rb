@@ -40,7 +40,7 @@ module Legion
             params['$orderby'] = orderby if orderby
             params['$filter'] = filter if filter
             conn = graph_connection(**)
-            response = conn.get("chats/#{chat_id}/messages", params)
+            response = conn.get("chats/#{URI.encode_uri_component(chat_id.to_s)}/messages", params)
             body = response.body
 
             return { result: body } if max_pages <= 1
@@ -77,7 +77,7 @@ module Legion
 
           def get_chat_message(chat_id:, message_id:, **)
             log.debug "get_chat_message(chat_id: #{chat_id}, message_id: #{message_id})"
-            response = graph_connection(**).get("chats/#{chat_id}/messages/#{message_id}")
+            response = graph_connection(**).get("chats/#{URI.encode_uri_component(chat_id.to_s)}/messages/#{URI.encode_uri_component(message_id.to_s)}")
             { result: response.body }
           end
 
@@ -97,7 +97,7 @@ module Legion
             log.debug "send_chat_message(chat_id: #{chat_id}, content: #{content}, content_type: #{content_type})"
             payload = { body: { contentType: content_type, content: content } }
             payload[:attachments] = attachments unless attachments.empty?
-            response = graph_connection(**).post("chats/#{chat_id}/messages", payload)
+            response = graph_connection(**).post("chats/#{URI.encode_uri_component(chat_id.to_s)}/messages", payload)
             { result: response.body }
           end
 
@@ -116,7 +116,9 @@ module Legion
           def reply_to_chat_message(chat_id:, message_id:, content:, content_type: 'text', **)
             log.debug "reply_to_chat_message(chat_id: #{chat_id}, message_id: #{message_id}, content: #{content}, content_type: #{content_type})"
             payload = { body: { contentType: content_type, content: content } }
-            response = graph_connection(**).post("chats/#{chat_id}/messages/#{message_id}/replies", payload)
+            response = graph_connection(**).post(
+              "chats/#{URI.encode_uri_component(chat_id.to_s)}/messages/#{URI.encode_uri_component(message_id.to_s)}/replies", payload
+            )
             { result: response.body }
           end
 
@@ -140,7 +142,7 @@ module Legion
             per_page = [top, 50].min
             params = { '$top' => per_page }
             conn = graph_connection(**)
-            response = conn.get("chats/#{chat_id}/messages/#{message_id}/replies", params)
+            response = conn.get("chats/#{URI.encode_uri_component(chat_id.to_s)}/messages/#{URI.encode_uri_component(message_id.to_s)}/replies", params)
             body = response.body
 
             return { result: body } if max_pages <= 1

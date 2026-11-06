@@ -3,6 +3,7 @@
 require 'faraday'
 require 'legion/extensions/microsoft_teams/faraday/throttle_circuit'
 require 'legion/extensions/microsoft_teams/faraday/retry_after'
+require 'legion/extensions/microsoft_teams/faraday/read_store'
 
 module Legion
   module Extensions
@@ -12,10 +13,11 @@ module Legion
           include Legion::Extensions::Helpers::Lex if Legion::Extensions.const_defined?(:Helpers, false) &&
                                                       Legion::Extensions::Helpers.const_defined?(:Lex, false)
 
-          def graph_connection(token: nil, api_url: 'https://graph.microsoft.com/v1.0', **)
+          def graph_connection(token: nil, api_url: 'https://graph.microsoft.com/v1.0', refresh: false, **)
             token ||= entra_delegated_token
             ::Faraday.new(url: api_url) do |conn|
               conn.request :json
+              conn.use Legion::Extensions::MicrosoftTeams::Faraday::ReadStore, **read_store_options(refresh: refresh, source: :graph)
               conn.use Legion::Extensions::MicrosoftTeams::Faraday::ThrottleCircuit, **throttle_circuit_options
               conn.use Legion::Extensions::MicrosoftTeams::Faraday::RetryAfter, **retry_after_options
               conn.response :json, content_type: /\bjson$/
@@ -24,9 +26,10 @@ module Legion
             end
           end
 
-          def bot_connection(token: nil, service_url: 'https://smba.trafficmanager.net/teams/', **)
+          def bot_connection(token: nil, service_url: 'https://smba.trafficmanager.net/teams/', refresh: false, **)
             ::Faraday.new(url: service_url) do |conn|
               conn.request :json
+              conn.use Legion::Extensions::MicrosoftTeams::Faraday::ReadStore, **read_store_options(refresh: refresh, source: :bot)
               conn.use Legion::Extensions::MicrosoftTeams::Faraday::ThrottleCircuit, **throttle_circuit_options
               conn.use Legion::Extensions::MicrosoftTeams::Faraday::RetryAfter, **retry_after_options
               conn.response :json, content_type: /\bjson$/
@@ -36,7 +39,7 @@ module Legion
           end
 
           def user_path(user_id = 'me')
-            user_id == 'me' ? 'me' : "users/#{user_id}"
+            user_id == 'me' ? 'me' : "users/#{URI.encode_uri_component(user_id.to_s)}"
           end
 
           def oauth_connection(tenant_id: 'common', **)
@@ -47,6 +50,16 @@ module Legion
           end
 
           private
+
+          def read_store_options(refresh:, source:)
+            configured = respond_to?(:settings, true) ? settings : {}
+            store = configured[:store] || configured['store'] || {}
+            {
+              configuration: Legion::Extensions::MicrosoftTeams.default_settings.fetch(:store).merge(store.transform_keys(&:to_sym)),
+              refresh:       refresh,
+              source:        source
+            }
+          end
 
           def entra_delegated_token
             Legion::Extensions::Identity::Entra::Helpers::TokenManager.load_token(:delegated)

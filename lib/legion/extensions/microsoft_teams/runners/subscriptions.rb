@@ -38,7 +38,7 @@ module Legion
                      trigger_words: %w[subscription webhook]
 
           def get_subscription(subscription_id:, **)
-            response = graph_connection(**).get("subscriptions/#{subscription_id}")
+            response = graph_connection(**).get("subscriptions/#{URI.encode_uri_component(subscription_id.to_s)}")
             { result: response.body }
           end
 
@@ -87,7 +87,7 @@ module Legion
 
           def renew_subscription(subscription_id:, expiration:, **)
             payload = { expirationDateTime: expiration }
-            response = graph_connection(**).patch("subscriptions/#{subscription_id}", payload)
+            response = graph_connection(**).patch("subscriptions/#{URI.encode_uri_component(subscription_id.to_s)}", payload)
             { result: response.body }
           end
 
@@ -102,7 +102,7 @@ module Legion
                      trigger_words: %w[unsubscribe delete]
 
           def delete_subscription(subscription_id:, **)
-            response = graph_connection(**).delete("subscriptions/#{subscription_id}")
+            response = graph_connection(**).delete("subscriptions/#{URI.encode_uri_component(subscription_id.to_s)}")
             { result: response.body }
           end
 
@@ -120,7 +120,7 @@ module Legion
 
           def subscribe_to_chat_messages(chat_id:, notification_url:, expiration:, client_state: nil, **)
             create_subscription(
-              resource:         "/chats/#{chat_id}/messages",
+              resource:         "/chats/#{URI.encode_uri_component(chat_id.to_s)}/messages",
               change_type:      'created,updated',
               notification_url: notification_url,
               expiration:       expiration,
@@ -145,7 +145,7 @@ module Legion
           def subscribe_to_channel_messages(team_id:, channel_id:, notification_url:, expiration:,
                                             client_state: nil, **)
             create_subscription(
-              resource:         "/teams/#{team_id}/channels/#{channel_id}/messages",
+              resource:         "/teams/#{URI.encode_uri_component(team_id.to_s)}/channels/#{URI.encode_uri_component(channel_id.to_s)}/messages",
               change_type:      'created,updated',
               notification_url: notification_url,
               expiration:       expiration,

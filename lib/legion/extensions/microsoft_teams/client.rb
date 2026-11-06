@@ -16,6 +16,13 @@ require 'legion/extensions/microsoft_teams/runners/transcripts'
 require 'legion/extensions/microsoft_teams/runners/people'
 require 'legion/extensions/microsoft_teams/runners/ownership'
 require 'legion/extensions/microsoft_teams/runners/loop'
+require 'legion/extensions/microsoft_teams/runners/conversations'
+require 'legion/extensions/microsoft_teams/runners/ai_insights'
+require 'legion/extensions/microsoft_teams/runners/meeting_artifacts'
+require 'legion/extensions/microsoft_teams/runners/call_events'
+require 'legion/extensions/microsoft_teams/runners/files'
+require 'legion/extensions/microsoft_teams/runners/activities'
+require 'legion/extensions/microsoft_teams/runners/app_installations'
 
 module Legion
   module Extensions
@@ -39,6 +46,13 @@ module Legion
         include Runners::People
         include Runners::Ownership
         include Runners::Loop
+        include Legion::Extensions::MicrosoftTeams::Runners::Conversations
+        include Legion::Extensions::MicrosoftTeams::Runners::AiInsights
+        include Legion::Extensions::MicrosoftTeams::Runners::MeetingArtifacts
+        include Legion::Extensions::MicrosoftTeams::Runners::CallEvents
+        include Legion::Extensions::MicrosoftTeams::Runners::Files
+        include Legion::Extensions::MicrosoftTeams::Runners::Activities
+        include Legion::Extensions::MicrosoftTeams::Runners::AppInstallations
 
         attr_reader :opts
 

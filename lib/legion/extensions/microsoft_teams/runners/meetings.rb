@@ -67,8 +67,8 @@ module Legion
                      trigger_words: %w[meeting details]
 
           def get_meeting(meeting_id:, user_id: 'me', **)
-            response = graph_connection(**).get("#{user_path(user_id)}/onlineMeetings/#{meeting_id}")
-            { result: response.body }
+            response = graph_connection(**).get("#{user_path(user_id)}/onlineMeetings/#{URI.encode_uri_component(meeting_id.to_s)}")
+            { result: response.body, success: response.success?, status: response.status }
           end
 
           definition :create_meeting,
@@ -109,7 +109,7 @@ module Legion
             payload[:subject] = subject if subject
             payload[:startDateTime] = start_time if start_time
             payload[:endDateTime] = end_time if end_time
-            response = graph_connection(**).patch("#{user_path(user_id)}/onlineMeetings/#{meeting_id}", payload)
+            response = graph_connection(**).patch("#{user_path(user_id)}/onlineMeetings/#{URI.encode_uri_component(meeting_id.to_s)}", payload)
             { result: response.body }
           end
 
@@ -123,7 +123,7 @@ module Legion
                      trigger_words: %w[delete cancel]
 
           def delete_meeting(meeting_id:, user_id: 'me', **)
-            response = graph_connection(**).delete("#{user_path(user_id)}/onlineMeetings/#{meeting_id}")
+            response = graph_connection(**).delete("#{user_path(user_id)}/onlineMeetings/#{URI.encode_uri_component(meeting_id.to_s)}")
             { result: response.body }
           end
 
@@ -141,7 +141,7 @@ module Legion
           def get_meeting_by_join_url(join_url:, user_id: 'me', **)
             params = { '$filter' => "joinWebUrl eq '#{join_url.gsub("'", "''")}'" }
             response = graph_connection(**).get("#{user_path(user_id)}/onlineMeetings", params)
-            { result: response.body }
+            { result: response.body, success: response.success?, status: response.status }
           end
 
           definition :list_attendance_reports,
@@ -154,7 +154,7 @@ module Legion
                      trigger_words: %w[attendance attendees report]
 
           def list_attendance_reports(meeting_id:, user_id: 'me', **)
-            response = graph_connection(**).get("#{user_path(user_id)}/onlineMeetings/#{meeting_id}/attendanceReports")
+            response = graph_connection(**).get("#{user_path(user_id)}/onlineMeetings/#{URI.encode_uri_component(meeting_id.to_s)}/attendanceReports")
             { result: response.body }
           end
 
@@ -170,7 +170,8 @@ module Legion
                      trigger_words: %w[attendance details]
 
           def get_attendance_report(meeting_id:, report_id:, user_id: 'me', **)
-            response = graph_connection(**).get("#{user_path(user_id)}/onlineMeetings/#{meeting_id}/attendanceReports/#{report_id}")
+            meeting_path = "#{user_path(user_id)}/onlineMeetings/#{URI.encode_uri_component(meeting_id.to_s)}"
+            response = graph_connection(**).get("#{meeting_path}/attendanceReports/#{URI.encode_uri_component(report_id.to_s)}")
             { result: response.body }
           end
 
@@ -186,15 +187,19 @@ module Legion
             return { error: 'provide chat_thread_id or join_url' } unless chat_thread_id || join_url
 
             unless join_url
-              chat_response = graph_connection(**).get("chats/#{chat_thread_id}")
+              chat_response = graph_connection(**).get("chats/#{URI.encode_uri_component(chat_thread_id.to_s)}")
               chat_body = chat_response.body
-              return { error: 'chat not found', result: chat_body } unless chat_body.is_a?(Hash) && !chat_body.key?('error')
+              unless chat_response.success? && chat_body.is_a?(Hash) && !chat_body.key?('error')
+                return { success: false, status: chat_response.status, error: 'chat not found', result: chat_body }
+              end
 
               join_url = chat_body.dig('onlineMeetingInfo', 'joinWebUrl')
               return { error: 'chat has no onlineMeetingInfo', result: chat_body } unless join_url
             end
 
             meeting_response = get_meeting_by_join_url(join_url: join_url, user_id: user_id, **)
+            return meeting_response if meeting_response[:success] == false
+
             meeting_body = meeting_response[:result]
             items = meeting_body.is_a?(Hash) ? meeting_body['value'] : nil
             return { error: 'could not resolve meeting from join URL', result: meeting_body } unless items.is_a?(Array) && !items.empty?

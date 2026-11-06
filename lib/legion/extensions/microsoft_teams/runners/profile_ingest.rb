@@ -1,13 +1,12 @@
 # frozen_string_literal: true
 
-require 'json'
+require 'legion/json/helper'
 require 'digest'
 require 'legion/extensions/microsoft_teams/errors'
 require 'legion/extensions/microsoft_teams/helpers/client'
-require 'legion/extensions/microsoft_teams/helpers/graph_cache'
 require 'legion/extensions/microsoft_teams/helpers/permission_guard'
-require 'legion/extensions/microsoft_teams/helpers/high_water_mark'
 require 'legion/extensions/microsoft_teams/helpers/transform_definitions'
+require 'legion/extensions/microsoft_teams/helpers/identities'
 
 module Legion
   module Extensions
@@ -15,10 +14,10 @@ module Legion
       module Runners
         module ProfileIngest
           extend Legion::Extensions::Definitions
+          include Legion::JSON::Helper
           include Helpers::Client
           include Helpers::PermissionGuard
-          include Helpers::HighWaterMark
-          include Helpers::GraphCache
+          include Legion::Extensions::MicrosoftTeams::Helpers::Identities
           extend self
 
           definition :full_ingest, mcp_exposed: false
@@ -50,7 +49,7 @@ module Legion
           end
 
           def ingest_self(token:, **)
-            conn = graph_connection(token: token)
+            conn = graph_connection(token: token, refresh: true)
             profile = conn.get('me').body
 
             presence = begin
@@ -76,7 +75,7 @@ module Legion
           def ingest_people(token:, top: 25, **)
             return { skipped: true, reason: :permission_denied } if permission_denied?('/me/people')
 
-            conn = graph_connection(token: token)
+            conn = graph_connection(token: token, refresh: true)
             resp = conn.get('me/people', { '$top' => top })
 
             if resp.respond_to?(:status) && resp.status == 403
@@ -101,49 +100,27 @@ module Legion
           end
 
           def ingest_conversations(token:, people:, top_people: 10, message_depth: 50, **)
-            return { ingested: 0 } if people.empty?
-
-            conn = graph_connection(token: token)
-            chats = cached_graph_get(conn: conn, path: 'me/chats',
-                                     params: { '$top' => 50 })
-                    .then { |body| (body || {}).fetch('value', []) }
+            conn = graph_connection(token: token, refresh: true)
+            chats = (conn.get('me/chats', { '$top' => 50 }).body || {}).fetch('value', [])
             one_on_ones = chats.select { |c| c['chatType'] == 'oneOnOne' }
 
             email_to_chat = build_chat_member_index(conn: conn, chats: one_on_ones)
-            ingested = 0
-
-            people.first(top_people).each do |person|
-              email = person.dig('scoredEmailAddresses', 0, 'address')&.downcase
-              next unless email
-
-              chat = email_to_chat[email]
-              next unless chat
-
+            reader = Legion::Extensions::MicrosoftTeams::Runners::Storage.reader_context(token_hash: Digest::SHA256.hexdigest(token))
+            collected = one_on_ones.first(top_people).filter_map do |chat|
               messages = fetch_new_messages(conn: conn, chat_id: chat['id'], depth: message_depth)
-              next if messages.empty?
-
-              extraction = extract_conversation(messages: messages, peer_name: person['displayName'])
-              next unless extraction
-
-              memory_runner.store_trace(
-                type:            :episodic,
-                content_payload: ::JSON.dump({
-                                               peer: person['displayName'], chat_id: chat['id'],
-                  summary: extraction, last_active: messages.first&.dig('createdDateTime')
-                                             }),
-                domain_tags:     ['teams', 'conversation', "peer:#{person['displayName']}"],
-                confidence:      0.6,
-                origin:          :direct_experience
-              )
-
-              update_extended_hwm(chat_id: chat['id'],
-                                  last_message_at: messages.map { |m| m['createdDateTime'] }.max,
-                                  new_message_count: messages.length, ingested: true)
-              persist_hwm_as_trace(chat_id: chat['id'])
-              ingested += 1
+              { chat: chat, messages: messages } unless messages.empty?
+            end
+            ingested = 0
+            collected.each do |entry|
+              person = people.find do |candidate|
+                email = candidate.dig('scoredEmailAddresses', 0, 'address')&.downcase
+                email && email_to_chat[email] == entry[:chat]
+              end || {}
+              status = profile_project_conversation(**entry, person: person, reader: reader, token: token)
+              ingested += 1 if status == 'completed'
             end
 
-            { ingested: ingested }
+            { ingested: ingested, source_conversations: collected.length }
           # rubocop:disable Legion/RescueLogging/NoCapture
           # Re-raise unlogged: full_ingest logs the throttle once and aborts
           # the fan-out. A throttle is a fleet signal, not a per-stage error;
@@ -157,46 +134,16 @@ module Legion
           end
 
           def ingest_teams_and_meetings(token:, **)
-            conn = graph_connection(token: token)
-            teams_count = 0
-
-            unless permission_denied?('/me/joinedTeams')
-              teams_resp = conn.get('me/joinedTeams')
-              teams = (teams_resp.body || {}).fetch('value', [])
-
-              teams.each do |team|
-                members_resp = conn.get("teams/#{team['id']}/members")
-                members = (members_resp.body || {}).fetch('value', [])
-                memory_runner.store_trace(
-                  type:            :semantic,
-                  content_payload: ::JSON.dump({ team: team['displayName'], member_count: members.length,
-                                                 members: members.map { |m| m['displayName'] } }),
-                  domain_tags:     ['teams', 'org', "team:#{team['displayName']}"],
-                  confidence:      0.8,
-                  origin:          :direct_experience
-                )
-                teams_count += 1
-              end
+            conn = graph_connection(token: token, refresh: true)
+            collected = profile_collect_teams_and_meetings(conn: conn)
+            teams_count = collected[:teams].count do |entry|
+              profile_project_team(**entry, token: token) == 'completed'
             end
-
-            meetings_count = 0
-            unless permission_denied?('/me/onlineMeetings')
-              meetings_resp = conn.get('me/onlineMeetings')
-              meetings = (meetings_resp.body || {}).fetch('value', [])
-              meetings.each do |meeting|
-                memory_runner.store_trace(
-                  type:            :episodic,
-                  content_payload: ::JSON.dump(meeting.slice('subject', 'startDateTime', 'endDateTime',
-                                                             'participants')),
-                  domain_tags:     %w[teams meeting],
-                  confidence:      0.5,
-                  origin:          :direct_experience
-                )
-                meetings_count += 1
-              end
+            meetings_count = collected[:meetings].count do |meeting|
+              profile_project_meeting(meeting: meeting, response: collected[:meetings_response], token: token) == 'completed'
             end
-
-            { teams: teams_count, meetings: meetings_count }
+            { teams: teams_count, meetings: meetings_count,
+              source_teams: collected[:teams].length, source_meetings: collected[:meetings].length }
           # rubocop:disable Legion/RescueLogging/NoCapture
           # Re-raise unlogged: full_ingest logs the throttle once and aborts
           # the fan-out. A throttle is a fleet signal, not a per-stage error;
@@ -214,8 +161,6 @@ module Legion
             people_result = ingest_people(token: token, top: 25)
             people = people_result[:skipped] ? [] : (people_result[:people] || [])
 
-            return { refreshed: true, conversations: 0 } if people.empty?
-
             ingest_conversations(token: token, people: people,
                                  top_people: top_people, message_depth: message_depth)
           end
@@ -224,13 +169,209 @@ module Legion
 
           private
 
+          def profile_claim_conversation_messages(messages:, chat_id:, reader_key:, versions:)
+            messages.select do |msg|
+              next false unless msg['id'] && !msg['deletedDateTime']
+
+              path = "/chats/#{URI.encode_uri_component(chat_id.to_s)}/messages/#{URI.encode_uri_component(msg['id'].to_s)}"
+              source = Legion::Extensions::MicrosoftTeams::Runners::Storage.source_message(reader_key: reader_key, source_path: path)
+              next false unless source[:success] && source[:source_path] == path &&
+                                source.dig(:conversation, :external_id) == chat_id &&
+                                source.dig(:conversation, :source_kind) == 'graph' && source.dig(:message, :raw) == msg
+
+              claim = Legion::Extensions::MicrosoftTeams::Runners::Storage.claim_projection(
+                reader_key: reader_key, source_key: "#{path}:#{source[:version]}", projection: 'conversation_summary'
+              )
+              versions[path] = source[:version] if claim[:success] && claim[:claimed]
+            end
+          end
+
+          def profile_conversation_current?(reader:, token:, versions:)
+            return false unless profile_projection_allowed?(reader: reader, token: token)
+
+            versions.all? do |path, version|
+              source = Legion::Extensions::MicrosoftTeams::Runners::Storage.source_message(reader_key: reader[:reader_key], source_path: path)
+              source[:success] && source[:version] == version
+            end
+          end
+
+          def profile_project_conversation(chat:, messages:, person:, reader:, token:)
+            versions = {}
+            status = 'unknown'
+            return unless defined?(Legion::Extensions::Agentic::Memory::Trace::Runners::Traces)
+            return unless defined?(Legion::Extensions::Transformer::Client) || defined?(Legion::LLM)
+            return unless profile_projection_allowed?(reader: reader, token: token)
+
+            messages = profile_claim_conversation_messages(messages: messages, chat_id: chat['id'],
+                                                           reader_key: reader[:reader_key], versions: versions)
+            return if messages.empty?
+
+            extraction = extract_conversation(messages: messages, peer_name: person['displayName'])
+            return unless extraction
+
+            unless profile_conversation_current?(reader: reader, token: token, versions: versions)
+              status = 'failed'
+              return status
+            end
+
+            result = profile_publish_conversation(chat: chat, messages: messages, person: person,
+                                                  reader_key: reader[:reader_key], versions: versions, extraction: extraction)
+            status = profile_trace_status(result: result)
+          rescue Errors::Throttled => e
+            log.warn("ProfileIngest conversation collection throttled: #{e.message}")
+            raise
+          rescue StandardError => e
+            handle_exception(e, level: :warn, operation: 'ProfileIngest#project_conversation')
+            status
+          ensure
+            versions.each do |path, version|
+              Legion::Extensions::MicrosoftTeams::Runners::Storage.finish_projection(
+                reader_key: reader[:reader_key], source_key: "#{path}:#{version}", projection: 'conversation_summary', status: status
+              )
+            end
+          end
+
+          def profile_publish_conversation(chat:, messages:, person:, reader_key:, versions:, extraction:)
+            payload = { reader_key: reader_key, source_paths: versions.keys, peer: person['displayName'], chat_id: chat['id'],
+                        summary: extraction, last_active: messages.first&.dig('createdDateTime') }
+            tags = ['teams', 'conversation', "peer:#{person['displayName']}", "reader:#{reader_key}"] +
+                   versions.flat_map { |path, version| ["source_path:#{path}", "source_version:#{path}=#{version}"] }
+            memory_runner.store_trace(
+              type: :episodic, content_payload: json_dump(payload), domain_tags: tags, confidence: 0.6, origin: :direct_experience
+            )
+          end
+
+          def profile_collect_teams_and_meetings(conn:)
+            collected = { teams: [], meetings: [] }
+            unless permission_denied?('/me/joinedTeams')
+              teams = (conn.get('me/joinedTeams').body || {}).fetch('value', [])
+              teams.each do |team|
+                response = conn.get("teams/#{URI.encode_uri_component(team['id'].to_s)}/members")
+                collected[:teams] << { team: team, response: response } if response.headers['x-legion-source-persisted'] == 'true'
+              rescue Errors::Throttled => e
+                log.warn("ProfileIngest team collection throttled: #{e.message}")
+                raise
+              rescue StandardError => e
+                handle_exception(e, level: :warn, operation: 'ProfileIngest#collect_team')
+              end
+            end
+            unless permission_denied?('/me/onlineMeetings')
+              response = conn.get('me/onlineMeetings')
+              collected[:meetings_response] = response
+              collected[:meetings] = (response.body || {}).fetch('value', []) if response.headers['x-legion-source-persisted'] == 'true'
+            end
+            collected
+          end
+
+          def profile_project_team(team:, response:, token:)
+            status = 'unknown'
+            return unless defined?(Legion::Extensions::Agentic::Memory::Trace::Runners::Traces)
+
+            reader = Legion::Extensions::MicrosoftTeams::Runners::Storage.reader_context(token_hash: Digest::SHA256.hexdigest(token))
+            return unless profile_projection_allowed?(reader: reader, token: token)
+
+            members = (response.body || {}).fetch('value', [])
+            path = "/teams/#{URI.encode_uri_component(team['id'].to_s)}/members"
+            version = Digest::SHA256.hexdigest(json_dump(members))
+            claim = Legion::Extensions::MicrosoftTeams::Runners::Storage.claim_projection(
+              reader_key: reader.fetch(:reader_key), source_key: "#{path}:#{version}", projection: 'team_trace'
+            )
+            return unless claim[:success] && claim[:claimed]
+
+            unless profile_response_current?(reader: reader, token: token, path: path, response: response)
+              status = 'failed'
+              return status
+            end
+
+            payload = { team: team['displayName'], member_count: members.length, members: members.map { |member| member['displayName'] },
+                        reader_key: reader[:reader_key], source_paths: [path] }
+            result = memory_runner.store_trace(
+              type: :semantic, content_payload: json_dump(payload),
+              domain_tags: ['teams', 'org', "team:#{team['displayName']}", "reader:#{reader[:reader_key]}", "source_path:#{path}"],
+              confidence: 0.8, origin: :direct_experience
+            )
+            status = profile_trace_status(result: result)
+          rescue Errors::Throttled => e
+            log.warn("ProfileIngest team collection throttled: #{e.message}")
+            raise
+          rescue StandardError => e
+            handle_exception(e, level: :warn, operation: 'ProfileIngest#project_team')
+            status
+          ensure
+            if claim && claim[:claimed]
+              Legion::Extensions::MicrosoftTeams::Runners::Storage.finish_projection(
+                reader_key: reader[:reader_key], source_key: "#{path}:#{version}", projection: 'team_trace', status: status
+              )
+            end
+          end
+
+          def profile_response_current?(reader:, token:, path:, response:)
+            return false unless profile_projection_allowed?(reader: reader, token: token)
+
+            source = Legion::Extensions::MicrosoftTeams::Runners::Storage.source_response(
+              reader_key: reader[:reader_key], source_path: path, body: response.body
+            )
+            source[:success]
+          end
+
+          def profile_project_meeting(meeting:, response:, token:)
+            status = 'unknown'
+            return unless defined?(Legion::Extensions::Agentic::Memory::Trace::Runners::Traces)
+
+            reader = Legion::Extensions::MicrosoftTeams::Runners::Storage.reader_context(token_hash: Digest::SHA256.hexdigest(token))
+            return unless profile_projection_allowed?(reader: reader, token: token)
+
+            path = "/me/onlineMeetings/#{URI.encode_uri_component(meeting['id'].to_s)}"
+            version = Digest::SHA256.hexdigest(json_dump(meeting))
+            claim = Legion::Extensions::MicrosoftTeams::Runners::Storage.claim_projection(
+              reader_key: reader.fetch(:reader_key), source_key: "#{path}:#{version}", projection: 'meeting_trace'
+            )
+            return unless claim[:success] && claim[:claimed]
+
+            unless profile_response_current?(reader: reader, token: token, path: '/me/onlineMeetings', response: response)
+              status = 'failed'
+              return status
+            end
+
+            result = memory_runner.store_trace(
+              type: :episodic, content_payload: json_dump(meeting.merge('reader_key' => reader[:reader_key], 'source_paths' => [path])),
+              domain_tags: ['teams', 'meeting', "reader:#{reader[:reader_key]}", "source_path:#{path}"],
+              confidence: 0.5, origin: :direct_experience
+            )
+            status = profile_trace_status(result: result)
+          rescue Errors::Throttled => e
+            log.warn("ProfileIngest meeting projection throttled: #{e.message}")
+            raise
+          rescue StandardError => e
+            handle_exception(e, level: :warn, operation: 'ProfileIngest#project_meeting')
+            status
+          ensure
+            if claim && claim[:claimed]
+              Legion::Extensions::MicrosoftTeams::Runners::Storage.finish_projection(
+                reader_key: reader[:reader_key], source_key: "#{path}:#{version}", projection: 'meeting_trace', status: status
+              )
+            end
+          end
+
+          def profile_trace_status(result:)
+            return 'unknown' unless result.is_a?(Hash)
+            return 'failed' if result[:success] == false
+
+            result[:trace_id].to_s.empty? ? 'unknown' : 'completed'
+          end
+
+          def profile_projection_allowed?(reader:, token:)
+            current = Legion::Extensions::MicrosoftTeams::Runners::Storage.reader_context(token_hash: Digest::SHA256.hexdigest(token))
+            return false unless reader[:reader_key] && current[:reader_key] == reader[:reader_key]
+
+            identity_reader_matches_process?(reader: current)
+          end
+
           def build_chat_member_index(conn:, chats:)
             index = {}
             sorted = chats.sort_by { |c| CHAT_TYPE_PRIORITY[c['chatType']] || 99 }
             sorted.each do |chat|
-              members = cached_graph_get(conn: conn, path: "chats/#{chat['id']}/members",
-                                         shared: true, ttl: members_cache_ttl)
-                        .then { |body| (body || {}).fetch('value', []) }
+              members = (conn.get("chats/#{URI.encode_uri_component(chat['id'].to_s)}/members").body || {}).fetch('value', [])
               members.each do |m|
                 email = m['email']&.downcase
                 index[email] = chat if email && !index.key?(email)
@@ -248,21 +389,10 @@ module Legion
             {}
           end
 
-          def members_cache_ttl
-            return @members_cache_ttl if defined?(@members_cache_ttl)
-
-            @members_cache_ttl = if respond_to?(:settings, true) && settings.respond_to?(:dig)
-                                   settings.dig(:cache, :members_ttl) || 86_400
-                                 else
-                                   86_400
-                                 end
-          end
-
           def fetch_new_messages(conn:, chat_id:, depth: 50)
-            hwm = get_extended_hwm(chat_id: chat_id)
             params = { '$top' => depth, '$orderby' => 'createdDateTime desc' }
 
-            resp = conn.get("chats/#{chat_id}/messages", params)
+            resp = conn.get("chats/#{URI.encode_uri_component(chat_id.to_s)}/messages", params)
 
             unless (200..299).cover?(resp.status)
               error_code = resp.body&.dig('error', 'code')
@@ -271,9 +401,9 @@ module Legion
               @fetch_failures = (@fetch_failures || 0) + 1
               return []
             end
+            return [] unless resp.headers['x-legion-source-persisted'] == 'true'
 
-            messages = (resp.body || {}).fetch('value', [])
-            hwm_client_side_cut(messages: messages, hwm: hwm)
+            (resp.body || {}).fetch('value', [])
           # rubocop:disable Legion/RescueLogging/NoCapture
           # Re-raise unlogged: propagate to full_ingest so the per-chat
           # fan-out stops on the first throttle; full_ingest logs it once.
@@ -285,15 +415,6 @@ module Legion
                              chat_id: chat_id)
             @fetch_failures = (@fetch_failures || 0) + 1
             []
-          end
-
-          def hwm_client_side_cut(messages:, hwm:)
-            return messages unless hwm&.dig(:last_message_at)
-
-            cutoff = hwm[:last_message_at]
-            seen = Set.new
-            messages.take_while { |m| m['createdDateTime'] && m['createdDateTime'] > cutoff }
-                    .select { |m| seen.add?(m['id'] || Digest::SHA256.hexdigest(m.dig('body', 'content').to_s)[0, 16]) }
           end
 
           def extract_conversation(messages:, peer_name:)
@@ -314,7 +435,7 @@ module Legion
                 engine_options: definition[:engine_options] || {},
                 name:           definition[:name]
               )
-              result[:result] || result[:error] ? nil : result
+              result[:error] ? nil : (result[:result] || result)
             elsif defined?(Legion::LLM)
               llm_ask(message: "#{definition[:prompt]}\n\nConversation with #{peer_name}:\n#{text}")
             end

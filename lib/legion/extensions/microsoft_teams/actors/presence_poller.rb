@@ -47,7 +47,7 @@ module Legion
               return
             end
 
-            conn = graph_connection(token: token)
+            conn = graph_connection(token: token, refresh: true)
             response = conn.get("#{user_path}/presence")
             presence = response.body
             return unless presence.is_a?(Hash)

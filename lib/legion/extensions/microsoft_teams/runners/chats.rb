@@ -78,7 +78,7 @@ module Legion
 
           def get_chat(chat_id:, **)
             log.debug("get_chat(chat_id: #{chat_id}, **)")
-            response = graph_connection(**).get("chats/#{chat_id}")
+            response = graph_connection(**).get("chats/#{URI.encode_uri_component(chat_id.to_s)}")
             { result: response.body }
           end
 
@@ -113,7 +113,7 @@ module Legion
 
           def list_chat_members(chat_id:, **)
             log.debug "list_chat_members(chat_id: #{chat_id})"
-            response = graph_connection(**).get("chats/#{chat_id}/members")
+            response = graph_connection(**).get("chats/#{URI.encode_uri_component(chat_id.to_s)}/members")
             { result: response.body }
           end
 
@@ -132,9 +132,9 @@ module Legion
             payload = {
               '@odata.type'     => '#microsoft.graph.aadUserConversationMember',
               'roles'           => roles,
-              'user@odata.bind' => "https://graph.microsoft.com/v1.0/users('#{user_id}')"
+              'user@odata.bind' => "https://graph.microsoft.com/v1.0/users('#{URI.encode_uri_component(user_id.to_s)}')"
             }
-            response = graph_connection(**).post("chats/#{chat_id}/members", payload)
+            response = graph_connection(**).post("chats/#{URI.encode_uri_component(chat_id.to_s)}/members", payload)
             { result: response.body }
           end
 

@@ -36,10 +36,10 @@ module Legion
           def list_transcripts(meeting_id:, user_id: 'me', top: 50, max_pages: 1, **)
             params = { '$top' => top }
             conn = graph_connection(**)
-            response = conn.get("#{user_path(user_id)}/onlineMeetings/#{meeting_id}/transcripts", params)
+            response = conn.get("#{user_path(user_id)}/onlineMeetings/#{URI.encode_uri_component(meeting_id.to_s)}/transcripts", params)
             body = response.body
 
-            return { result: body } if max_pages <= 1
+            return { result: body, success: response.success?, status: response.status } if max_pages <= 1 || !response.success?
 
             all_values = Array(body['value'] || body[:value])
             next_link = body['@odata.nextLink'] || body[:'@odata.nextLink']
@@ -47,6 +47,10 @@ module Legion
 
             while next_link && pages_fetched < max_pages
               response = conn.get(next_link)
+              unless response.success?
+                return { result: { 'value' => all_values, '@odata.nextLink' => next_link },
+                         success: false, status: response.status, partial: true }
+              end
               page_body = response.body
               items = page_body['value'] || page_body[:value]
               all_values.concat(Array(items)) if items
@@ -57,7 +61,7 @@ module Legion
             result = { '@odata.context' => body['@odata.context'] || body[:'@odata.context'],
                        'value'          => all_values }
             result['@odata.nextLink'] = next_link if next_link
-            { result: result }
+            { result: result, success: true, status: response.status }
           end
 
           definition :get_transcript,
@@ -73,7 +77,7 @@ module Legion
 
           def get_transcript(meeting_id:, transcript_id:, user_id: 'me', **)
             response = graph_connection(**).get(
-              "#{user_path(user_id)}/onlineMeetings/#{meeting_id}/transcripts/#{transcript_id}"
+              "#{user_path(user_id)}/onlineMeetings/#{URI.encode_uri_component(meeting_id.to_s)}/transcripts/#{URI.encode_uri_component(transcript_id.to_s)}"
             )
             { result: response.body }
           end
@@ -93,12 +97,13 @@ module Legion
 
           def get_transcript_content(meeting_id:, transcript_id:, user_id: 'me', format: :vtt, **)
             accept = CONTENT_TYPES.fetch(format)
+            meeting_path = "#{user_path(user_id)}/onlineMeetings/#{URI.encode_uri_component(meeting_id.to_s)}"
             response = graph_connection(**).get(
-              "#{user_path(user_id)}/onlineMeetings/#{meeting_id}/transcripts/#{transcript_id}/content"
+              "#{meeting_path}/transcripts/#{URI.encode_uri_component(transcript_id.to_s)}/content"
             ) do |req|
               req.headers['Accept'] = accept
             end
-            { result: response.body }
+            { result: response.body, success: response.success?, status: response.status }
           end
 
           include Legion::Extensions::Helpers::Lex if Legion::Extensions.const_defined?(:Helpers, false) &&

@@ -19,7 +19,6 @@ module Legion
 
           def enabled?
             settings.dig(:incremental_sync, :enabled) &&
-              defined?(Legion::Extensions::Agentic::Memory::Trace::Runners::Traces) &&
               token_available?
           rescue StandardError => e
             handle_exception(e, level: :warn, operation: 'IncrementalSync#enabled?')

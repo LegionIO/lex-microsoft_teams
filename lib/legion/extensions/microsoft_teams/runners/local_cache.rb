@@ -9,6 +9,8 @@ module Legion
         module LocalCache
           extend Legion::Extensions::Definitions
 
+          module_function
+
           definition :extract_local_messages, mcp_exposed: false
           definition :local_cache_available?, mcp_exposed: false
           definition :local_cache_stats, mcp_exposed: false
@@ -21,7 +23,7 @@ module Legion
             extractor = MicrosoftTeams::LocalCache::Extractor.new(**opts)
             messages = extractor.extract(since: since, channels: channels,
                                          senders: senders, skip_bots: skip_bots)
-            { result: messages.map { |m| message_to_hash(m) } }
+            { result: messages.map(&:to_h), source_context: :unresolved_local_account }
           end
 
           # Check if the local Teams cache is available.
@@ -42,25 +44,6 @@ module Legion
 
           include Legion::Extensions::Helpers::Lex if Legion::Extensions.const_defined?(:Helpers, false) &&
                                                       Legion::Extensions::Helpers.const_defined?(:Lex, false)
-
-          private
-
-          def message_to_hash(msg)
-            {
-              content:       msg.content,
-              sender:        msg.sender,
-              sender_id:     msg.sender_id,
-              message_type:  msg.message_type,
-              content_type:  msg.content_type,
-              compose_time:  msg.compose_time,
-              thread_id:     msg.thread_id,
-              thread_type:   msg.thread_type,
-              thread_topic:  msg.thread_topic,
-              client_msg_id: msg.client_msg_id,
-              content_hash:  msg.content_hash,
-              message_id:    msg.message_id
-            }
-          end
         end
       end
     end

@@ -1,12 +1,11 @@
 # frozen_string_literal: true
 
-require 'json'
+require 'legion/json/helper'
 require 'digest'
 require 'legion/extensions/microsoft_teams/errors'
 require 'legion/extensions/microsoft_teams/helpers/client'
-require 'legion/extensions/microsoft_teams/helpers/graph_cache'
 require 'legion/extensions/microsoft_teams/helpers/permission_guard'
-require 'legion/extensions/microsoft_teams/helpers/high_water_mark'
+require 'legion/extensions/microsoft_teams/helpers/identities'
 
 module Legion
   module Extensions
@@ -14,91 +13,50 @@ module Legion
       module Runners
         module ApiIngest
           extend Legion::Extensions::Definitions
+          include Legion::JSON::Helper
           include Helpers::Client
           include Helpers::PermissionGuard
-          include Helpers::HighWaterMark
-          include Helpers::GraphCache
+          include Helpers::Identities
           extend self
 
           definition :ingest_api, mcp_exposed: false
 
-          def ingest_api(token:, top_people: 15, message_depth: 50, skip_bots: true, imprint_active: false, **) # rubocop:disable Metrics/AbcSize,Metrics/MethodLength
+          def ingest_api(token:, top_people: 15, message_depth: 50, skip_bots: true, imprint_active: false, **)
             log.debug("ApiIngest#ingest_api top_people=#{top_people} message_depth=#{message_depth}")
-            return error_result('lex-memory not loaded') unless memory_available?
             return error_result('no token provided') unless token && !token.empty?
 
             @fetch_failures = 0
-            restore_hwm_from_traces
 
             people = fetch_top_people(token: token, top: top_people)
             log.debug("ApiIngest: fetched #{people.size} top people")
-            return error_result('people endpoint denied or empty') if people.empty?
 
             chats = fetch_one_on_one_chats(token: token)
             log.debug("ApiIngest: fetched #{chats.size} oneOnOne chats")
             return error_result('no 1:1 chats found') if chats.empty?
 
-            existing_hashes = load_existing_hashes
-            conn = graph_connection(token: token)
+            conn = graph_connection(token: token, refresh: true)
             chat_index = build_chat_member_index(conn: conn, chats: chats)
-            stored = 0
-            skipped = 0
-            people_ingested = 0
+            token_hash = Digest::SHA256.hexdigest(token)
+            # Finish durable source retrieval before any optional projection can fail.
+            chat_messages = chats.to_h do |chat|
+              [chat['id'], fetch_chat_messages(conn: conn, chat_id: chat['id'], depth: message_depth)]
+            end
+            projection = { stored: 0, skipped: 0, people_ingested: 0 }
             thread_groups = Hash.new { |h, k| h[k] = [] }
             person_texts = Hash.new { |h, k| h[k] = [] }
-
-            people.each do |person|
-              chat = find_chat_for_person_indexed(person: person, chat_index: chat_index)
-              unless chat
-                log.debug("ApiIngest: no chat match for #{person['displayName']} " \
-                          "(email=#{person.dig('scoredEmailAddresses', 0, 'address')}, id=#{person['id']})")
-                next
-              end
-              log.info("ApiIngest: matched #{person['displayName']} to chat #{chat['id']}")
-
-              messages = fetch_chat_messages(conn: conn, chat_id: chat['id'], depth: message_depth)
-              next if messages.empty?
-
-              msg_stored = 0
-              messages.each do |msg|
-                next if skip_bots && bot_message_graph?(msg)
-
-                text = extract_body_text(msg)
-                next if text.length < 5
-
-                content_hash = msg['id'] || Digest::SHA256.hexdigest(text)[0, 16]
-                if existing_hashes.include?(content_hash)
-                  skipped += 1
-                  next
-                end
-
-                trace_result = store_graph_message(msg, text, person, chat['id'],
-                                                   content_hash:   content_hash,
-                                                   imprint_active: imprint_active)
-                if trace_result
-                  stored += 1
-                  msg_stored += 1
-                  existing_hashes << content_hash
-                  thread_groups[chat['id']] << trace_result[:trace_id]
-                  person_texts[person['displayName']] << text
-                else
-                  skipped += 1
-                end
-              end
-
-              next unless msg_stored.positive?
-
-              people_ingested += 1
-              update_extended_hwm(chat_id: chat['id'],
-                                  last_message_at: messages.filter_map { |m| m['createdDateTime'] }.max,
-                                  new_message_count: msg_stored, ingested: true)
-            end
+            options = { token_hash: token_hash, skip_bots: skip_bots, imprint_active: imprint_active }
+            graph_project_chats(chats: chats, chat_messages: chat_messages, people: people, chat_index: chat_index,
+                                counts: projection, thread_groups: thread_groups, person_texts: person_texts, options: options)
+            stored = projection[:stored]
+            skipped = projection[:skipped]
+            people_ingested = projection[:people_ingested]
+            source_messages = chat_messages.values.sum(&:length)
 
             coactivate_thread_traces(thread_groups)
             flush_trace_store if stored.positive?
-            apollo_results = publish_to_apollo(person_texts) if stored.positive?
+            apollo_results = publish_to_apollo(person_texts, token_hash: token_hash) if stored.positive?
 
-            { result: { stored: stored, skipped: skipped, people_ingested: people_ingested,
+            { result: { stored: stored, source_messages: source_messages, skipped: skipped, people_ingested: people_ingested,
                         people_found: people.length, chats_found: chats.length,
                         fetch_failures: @fetch_failures,
                         apollo: apollo_results } }
@@ -126,11 +84,101 @@ module Legion
 
           private
 
+          def graph_project_chats(chats:, chat_messages:, people:, chat_index:, counts:, thread_groups:, person_texts:, options:)
+            chats.each do |chat|
+              person = people.find { |candidate| find_chat_for_person_indexed(person: candidate, chat_index: chat_index) == chat } || {}
+              next unless memory_available?
+
+              before = counts[:stored]
+              chat_messages.fetch(chat['id']).each do |msg|
+                result = graph_project_message(msg: msg, chat_id: chat['id'], **options)
+                next unless result
+
+                if result[:status] == 'completed'
+                  counts[:stored] += 1
+                  thread_groups[chat['id']] << result[:trace_id]
+                  person_texts[[result[:reader_key], person['displayName']]] << result[:lineage]
+                else
+                  counts[:skipped] += 1
+                end
+              end
+              counts[:people_ingested] += 1 if counts[:stored] > before
+            end
+          end
+
+          def graph_message_source(msg:, chat_id:, token_hash:)
+            reader = Legion::Extensions::MicrosoftTeams::Runners::Storage.reader_context(token_hash: token_hash)
+            return unless identity_reader_matches_process?(reader: reader)
+
+            reader_key = reader.fetch(:reader_key)
+            source_path = "/chats/#{URI.encode_uri_component(chat_id.to_s)}/messages/#{URI.encode_uri_component(msg['id'].to_s)}"
+            source = Legion::Extensions::MicrosoftTeams::Runners::Storage.source_message(reader_key: reader_key, source_path: source_path)
+            return unless source[:success] && source.dig(:conversation, :source_kind) == 'graph' &&
+                          source.dig(:conversation, :external_id) == chat_id &&
+                          source.dig(:message, :raw) == msg && source.dig(:message, :body) == msg.dig('body', 'content')
+
+            { reader_key: reader_key, source_path: source.fetch(:source_path), version: source.fetch(:version) }
+          end
+
+          def graph_project_message(msg:, chat_id:, token_hash:, skip_bots:, imprint_active:)
+            projection_status = 'unknown'
+            return if skip_bots && bot_message_graph?(msg)
+            return if msg['deletedDateTime'] || !msg['id']
+
+            text = extract_body_text(msg)
+            return if text.length < 5
+
+            source = graph_message_source(msg: msg, chat_id: chat_id, token_hash: token_hash)
+            return unless source
+
+            reader_key, source_path, version = source.values_at(:reader_key, :source_path, :version)
+            claim = Legion::Extensions::MicrosoftTeams::Runners::Storage.claim_projection(
+              reader_key: reader_key, source_key: "#{source_path}:#{version}", projection: 'message_trace'
+            )
+            return { status: 'skipped' } unless claim[:success] && claim[:claimed]
+
+            lineage = { source_path: source_path, version: version }
+            unless graph_projection_sources_current?(token_hash: token_hash, reader_key: reader_key, sources: [lineage])
+              projection_status = 'failed'
+              return { status: projection_status }
+            end
+
+            result = store_graph_message(msg, text, chat_id,
+                                         content_hash: Digest::SHA256.hexdigest(json_dump([reader_key, source_path])),
+                                         reader_key: reader_key, source_path: source_path, source_version: version, imprint_active: imprint_active)
+            projection_status = graph_trace_status(result: result)
+            { status: projection_status, trace_id: result.is_a?(Hash) ? result[:trace_id] : nil,
+              reader_key: reader_key, lineage: lineage.merge(text: text) }
+          rescue StandardError => e
+            handle_exception(e, level: :warn, operation: 'ApiIngest#project_message')
+            { status: 'unknown' }
+          ensure
+            if claim && claim[:claimed]
+              Legion::Extensions::MicrosoftTeams::Runners::Storage.finish_projection(
+                reader_key: reader_key, source_key: "#{source_path}:#{version}", projection: 'message_trace', status: projection_status
+              )
+            end
+          end
+
+          def graph_trace_status(result:)
+            return 'unknown' unless result.is_a?(Hash)
+            return 'failed' if result[:success] == false
+
+            result[:trace_id].to_s.empty? ? 'unknown' : 'completed'
+          end
+
+          def graph_apollo_status(result:)
+            return 'unknown' unless result.is_a?(Hash)
+            return 'completed' if result[:success] == true
+
+            result[:success] == false ? 'failed' : 'unknown'
+          end
+
           def fetch_top_people(token:, top:)
             log.debug("ApiIngest#fetch_top_people top=#{top}")
             return [] if permission_denied?('/me/people')
 
-            conn = graph_connection(token: token)
+            conn = graph_connection(token: token, refresh: true)
             resp = conn.get('me/people', { '$top' => top })
 
             log.debug("ApiIngest: fetch_top_people status=#{resp.status} count=#{(resp.body || {}).fetch('value', []).size}")
@@ -156,7 +204,7 @@ module Legion
           end
 
           def fetch_one_on_one_chats(token:)
-            conn = graph_connection(token: token)
+            conn = graph_connection(token: token, refresh: true)
             all_chats = []
             url = 'me/chats'
             params = { '$top' => 50 }
@@ -206,9 +254,7 @@ module Legion
 
             sorted = chats.sort_by { |c| CHAT_TYPE_PRIORITY[c['chatType']] || 99 }
             sorted.each do |chat|
-              members = cached_graph_get(conn: conn, path: "chats/#{chat['id']}/members",
-                                         shared: true, ttl: members_cache_ttl)
-                        .then { |body| (body || {}).fetch('value', []) }
+              members = (conn.get("chats/#{URI.encode_uri_component(chat['id'].to_s)}/members").body || {}).fetch('value', [])
               members.each do |m|
                 email = m['email']&.downcase
                 alt_email = m.dig('additionalData', 'email')&.downcase
@@ -235,28 +281,13 @@ module Legion
 
           def find_chat_for_person_indexed(person:, chat_index:)
             email = person.dig('scoredEmailAddresses', 0, 'address')&.downcase
-            user_id = person['id']
-            display_name = person['displayName']&.downcase
-
-            chat_index[:email][email] ||
-              chat_index[:user_id][user_id] ||
-              chat_index[:name][display_name]
-          end
-
-          def hwm_client_side_cut(messages:, hwm:)
-            return messages unless hwm&.dig(:last_message_at)
-
-            cutoff = hwm[:last_message_at]
-            seen = Set.new
-            messages.take_while { |m| m['createdDateTime'] && m['createdDateTime'] > cutoff }
-                    .select { |m| seen.add?(m['id'] || Digest::SHA256.hexdigest(m.dig('body', 'content').to_s)[0, 16]) }
+            chat_index[:email][email] if email
           end
 
           def fetch_chat_messages(conn:, chat_id:, depth: 50)
-            hwm = get_extended_hwm(chat_id: chat_id)
             params = { '$top' => depth, '$orderby' => 'createdDateTime desc' }
 
-            resp = conn.get("chats/#{chat_id}/messages", params)
+            resp = conn.get("chats/#{URI.encode_uri_component(chat_id.to_s)}/messages", params)
 
             unless (200..299).cover?(resp.status)
               error_code = resp.body&.dig('error', 'code')
@@ -267,7 +298,6 @@ module Legion
             end
 
             messages = (resp.body || {}).fetch('value', [])
-            messages = hwm_client_side_cut(messages: messages, hwm: hwm)
             log.debug("ApiIngest: fetch_messages chat=#{chat_id} count=#{messages.size}")
             messages
           # rubocop:disable Legion/RescueLogging/NoCapture
@@ -302,13 +332,14 @@ module Legion
             %w[anonymousGuest azureCommunicationServicesUser].include?(user_type)
           end
 
-          def store_graph_message(msg, text, person, chat_id, content_hash:, imprint_active: false)
-            sender = msg.dig('from', 'user', 'displayName') || person['displayName'] || 'Unknown'
+          def store_graph_message(msg, text, chat_id, content_hash:, reader_key:, source_path:, source_version:, imprint_active: false)
+            sender = msg.dig('from', 'user', 'displayName') || 'Unknown'
             compose_time = msg['createdDateTime']
 
             domain_tags = build_graph_domain_tags(sender: sender, chat_id: chat_id,
                                                   compose_time: compose_time, content_hash: content_hash,
                                                   message_id: msg['id'])
+            domain_tags.push("reader:#{reader_key}", "source_path:#{source_path}", "source_version:#{source_path}=#{source_version}")
 
             memory_runner.store_trace(
               type:                :episodic,
@@ -320,9 +351,6 @@ module Legion
               emotional_intensity: 0.2,
               imprint_active:      imprint_active
             )
-          rescue StandardError => e
-            handle_exception(e, level: :warn, operation: 'ApiIngest#store_graph_message')
-            nil
           end
 
           def build_graph_domain_tags(sender:, chat_id:, compose_time:, content_hash:, message_id:)
@@ -334,20 +362,6 @@ module Legion
             tags << "time:#{compose_time}" if compose_time
             tags << "msg_id:#{message_id}" if message_id
             tags
-          end
-
-          def load_existing_hashes
-            store = Legion::Extensions::Agentic::Memory::Trace.shared_store
-            hashes = Set.new
-            store.all_traces(min_strength: 0.0).each do |trace|
-              trace[:domain_tags]&.each do |tag|
-                hashes << tag.delete_prefix('hash:') if tag.start_with?('hash:')
-              end
-            end
-            hashes
-          rescue StandardError => e
-            handle_exception(e, level: :warn, operation: 'ApiIngest#load_existing_hashes')
-            Set.new
           end
 
           def memory_available?
@@ -383,31 +397,69 @@ module Legion
             handle_exception(e, level: :warn, operation: 'ApiIngest#coactivate_thread_traces')
           end
 
-          def publish_to_apollo(person_texts)
+          def graph_projection_sources_current?(token_hash:, reader_key:, sources:)
+            reader = Legion::Extensions::MicrosoftTeams::Runners::Storage.reader_context(token_hash: token_hash)
+            return false unless reader[:reader_key] == reader_key && identity_reader_matches_process?(reader: reader)
+
+            sources.all? do |entry|
+              source = Legion::Extensions::MicrosoftTeams::Runners::Storage.source_message(
+                reader_key: reader_key, source_path: entry[:source_path]
+              )
+              source[:success] && source[:source_path] == entry[:source_path] && source[:version] == entry[:version]
+            end
+          end
+
+          def publish_to_apollo(person_texts, token_hash:)
             return { skipped: true, reason: :apollo_unavailable } unless apollo_available?
 
             ingested = 0
             entities_found = 0
             knowledge_runner = apollo_knowledge_runner
 
-            person_texts.each do |person_name, texts|
-              combined = texts.join("\n\n")
+            person_texts.each do |(reader_key, person_name), texts|
+              claim = nil
+              projection_status = 'unknown'
+              next unless graph_projection_sources_current?(token_hash: token_hash, reader_key: reader_key, sources: texts)
+
+              combined = texts.map { |entry| entry[:text] }.join("\n\n")
+              source_paths = texts.map { |entry| entry[:source_path] }
+              source_versions = texts.to_h { |entry| [entry[:source_path], entry[:version]] }
+              lineage_tags = source_versions.flat_map { |path, version| ["source_path:#{path}", "source_version:#{path}=#{version}"] }
               next if combined.length < 20
+
+              source_key = "observations:#{Digest::SHA256.hexdigest(json_dump([person_name, source_versions.sort]))}"
+              claim = Legion::Extensions::MicrosoftTeams::Runners::Storage.claim_projection(
+                reader_key: reader_key, source_key: source_key, projection: 'apollo_observation'
+              )
+              next unless claim[:success] && claim[:claimed]
+              next unless graph_projection_sources_current?(token_hash: token_hash, reader_key: reader_key, sources: texts)
 
               result = knowledge_runner.handle_ingest(
                 content:         "Conversation observations from #{person_name}: #{combined[0, 2000]}",
                 content_type:    :observation,
-                tags:            ['teams', 'graph_api', "peer:#{person_name}"],
+                tags:            ['teams', 'graph_api', "peer:#{person_name}", "reader:#{reader_key}"] + lineage_tags,
                 source_agent:    'teams-api-ingest',
                 source_provider: 'microsoft',
                 source_channel:  'teams_graph_api',
                 access_scope:    'private',
-                context:         { person: person_name, message_count: texts.length }
+                context:         { reader_key: reader_key, source_paths: source_paths, source_versions: source_versions,
+                                   person: person_name, message_count: texts.length }
               )
-              ingested += 1 if result[:success]
+              projection_status = graph_apollo_status(result: result)
+              ingested += 1 if projection_status == 'completed'
 
-              entity_result = extract_and_ingest_entities(combined, person_name, knowledge_runner)
+              entity_result = extract_and_ingest_entities(combined, person_name, knowledge_runner,
+                                                          reader_key: reader_key, token_hash: token_hash, sources: texts)
               entities_found += entity_result[:count] if entity_result[:success]
+            rescue StandardError => e
+              handle_exception(e, level: :warn, operation: 'ApiIngest#publish_observation')
+            ensure
+              if claim && claim[:claimed]
+                Legion::Extensions::MicrosoftTeams::Runners::Storage.finish_projection(
+                  reader_key: reader_key, source_key: source_key,
+                  projection: 'apollo_observation', status: projection_status
+                )
+              end
             end
 
             { ingested: ingested, entities_found: entities_found }
@@ -416,28 +468,56 @@ module Legion
             { skipped: true, reason: :error, error: e.message }
           end
 
-          def extract_and_ingest_entities(text, person_name, knowledge_runner)
+          def extract_and_ingest_entities(text, person_name, knowledge_runner, reader_key:, token_hash:, sources:)
             return { success: false, count: 0 } unless entity_extractor_available?
+            return { success: false, count: 0 } unless graph_projection_sources_current?(token_hash: token_hash, reader_key: reader_key, sources: sources)
 
             extractor = Object.new.extend(Legion::Extensions::Apollo::Runners::EntityExtractor)
             result = extractor.extract_entities(text: text[0, 4000])
-            return { success: false, count: 0 } unless result[:success] && result[:entities]&.any?
+            return { success: false, count: 0 } unless result.is_a?(Hash) && result[:success] == true && result[:entities]&.any?
+
+            source_versions = sources.to_h { |entry| [entry[:source_path], entry[:version]] }
+            lineage_tags = source_versions.flat_map { |path, version| ["source_path:#{path}", "source_version:#{path}=#{version}"] }
+            count = 0
 
             result[:entities].each do |entity|
-              knowledge_runner.handle_ingest(
+              claim = nil
+              projection_status = 'unknown'
+              break unless graph_projection_sources_current?(token_hash: token_hash, reader_key: reader_key, sources: sources)
+
+              source_key = "entity:#{Digest::SHA256.hexdigest(json_dump([entity[:type], entity[:name], source_versions.sort]))}"
+              claim = Legion::Extensions::MicrosoftTeams::Runners::Storage.claim_projection(
+                reader_key: reader_key, source_key: source_key, projection: 'apollo_entity'
+              )
+              next unless claim[:success] && claim[:claimed]
+              next unless graph_projection_sources_current?(token_hash: token_hash, reader_key: reader_key, sources: sources)
+
+              acknowledgment = knowledge_runner.handle_ingest(
                 content:         "#{entity[:type]}: #{entity[:name]}",
                 content_type:    entity[:type] == 'person' ? :association : :concept,
-                tags:            ['teams', 'entity', "entity_type:#{entity[:type]}", "peer:#{person_name}"],
+                tags:            ['teams', 'entity', "entity_type:#{entity[:type]}", "peer:#{person_name}", "reader:#{reader_key}"] + lineage_tags,
                 source_agent:    'teams-entity-extractor',
                 source_provider: 'microsoft',
                 source_channel:  'teams_graph_api',
                 access_scope:    'private',
-                context:         { entity_name: entity[:name], entity_type: entity[:type],
+                context:         { reader_key: reader_key, source_paths: source_versions.keys, source_versions: source_versions,
+                                   entity_name: entity[:name], entity_type: entity[:type],
                                    confidence: entity[:confidence], extracted_from: person_name }
               )
+              projection_status = graph_apollo_status(result: acknowledgment)
+              count += 1 if projection_status == 'completed'
+            rescue StandardError => e
+              handle_exception(e, level: :warn, operation: 'ApiIngest#ingest_entity')
+            ensure
+              if claim && claim[:claimed]
+                Legion::Extensions::MicrosoftTeams::Runners::Storage.finish_projection(
+                  reader_key: reader_key, source_key: source_key,
+                  projection: 'apollo_entity', status: projection_status
+                )
+              end
             end
 
-            { success: true, count: result[:entities].length }
+            { success: true, count: count }
           rescue StandardError => e
             handle_exception(e, level: :warn, operation: 'ApiIngest#extract_and_ingest_entities',
                              person_name: person_name)
@@ -456,16 +536,6 @@ module Legion
 
           def apollo_knowledge_runner
             @apollo_knowledge_runner ||= Object.new.extend(Legion::Extensions::Apollo::Runners::Knowledge)
-          end
-
-          def members_cache_ttl
-            return @members_cache_ttl if defined?(@members_cache_ttl)
-
-            @members_cache_ttl = if respond_to?(:settings, true) && settings.respond_to?(:dig)
-                                   settings.dig(:cache, :members_ttl) || 86_400
-                                 else
-                                   86_400
-                                 end
           end
 
           def error_result(message)

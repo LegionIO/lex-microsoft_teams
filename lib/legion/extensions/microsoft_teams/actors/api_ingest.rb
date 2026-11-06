@@ -33,8 +33,7 @@ module Legion
           end
 
           def enabled?
-            teams_settings.dig(:api_ingest, :enabled) &&
-              defined?(Legion::Extensions::Agentic::Memory::Trace::Runners::Traces)
+            teams_settings.dig(:api_ingest, :enabled)
           rescue StandardError => e
             handle_exception(e, level: :warn, operation: 'ApiIngest#enabled?')
             false

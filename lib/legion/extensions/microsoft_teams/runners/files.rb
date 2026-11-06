@@ -72,7 +72,7 @@ module Legion
 
           def get_drive_item(item_id:, user_id: 'me', **)
             log.debug "get_drive_item(item_id: #{item_id}), user_id: #{user_id}"
-            response = graph_connection(**).get("#{user_path(user_id)}/drive/items/#{item_id}")
+            response = graph_connection(**).get("#{user_path(user_id)}/drive/items/#{URI.encode_uri_component(item_id.to_s)}")
             { result: response.body }
           end
 
@@ -87,7 +87,7 @@ module Legion
 
           def get_drive_item_content(item_id:, user_id: 'me', **)
             log.debug "get_drive_item_content(item_id: #{item_id}, user_id: #{user_id})"
-            response = graph_connection(**).get("#{user_path(user_id)}/drive/items/#{item_id}/content")
+            response = graph_connection(**).get("#{user_path(user_id)}/drive/items/#{URI.encode_uri_component(item_id.to_s)}/content")
             { result: response.body }
           end
 
@@ -112,7 +112,7 @@ module Legion
             params = { '$top' => top }
             params['$select'] = select if select
             conn = graph_connection(**)
-            response = conn.get("teams/#{team_id}/drive/root/children", params)
+            response = conn.get("teams/#{URI.encode_uri_component(team_id.to_s)}/drive/root/children", params)
             body = response.body
 
             return { result: body } if max_pages <= 1

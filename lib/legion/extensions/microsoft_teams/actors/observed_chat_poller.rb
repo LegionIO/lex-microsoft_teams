@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require 'digest'
+
 module Legion
   module Extensions
     module MicrosoftTeams
@@ -25,6 +27,7 @@ module Legion
 
           def enabled?
             settings.dig(:observed_chat_poller, :enabled) &&
+              settings.dig(:bot, :observe, :enabled) &&
               defined?(Legion::Extensions::MicrosoftTeams::Runners::Bot) &&
               Legion.const_defined?(:Transport, false)
           rescue StandardError => e
@@ -57,12 +60,22 @@ module Legion
 
           def poll_observed_chat(chat_id:, owner_id:, peer_name:, token:)
             log.debug("ObservedChatPoller#poll_observed_chat chat_id=#{chat_id} peer_name=#{peer_name}")
-            conn = graph_connection(token: token)
-            response = conn.get("chats/#{chat_id}/messages",
+            conn = graph_connection(token: token, refresh: true)
+            response = conn.get("chats/#{URI.encode_uri_component(chat_id.to_s)}/messages",
                                 { '$top' => 10, '$orderby' => 'createdDateTime desc' })
             messages = response.body&.dig('value') || []
+            return unless response.headers['x-legion-source-persisted'] == 'true'
 
-            new_msgs = new_messages(chat_id: chat_id, messages: normalize_messages(messages))
+            reader = Legion::Extensions::MicrosoftTeams::Runners::Storage.reader_context(token_hash: Digest::SHA256.hexdigest(token))
+            return if reader[:reader_key].to_s.empty?
+
+            hwm_scope = "#{reader[:reader_key]}:observe:#{chat_id}"
+            unless get_hwm(chat_id: hwm_scope)
+              set_hwm(chat_id: hwm_scope, timestamp: Time.now.utc.iso8601(7))
+              return
+            end
+
+            new_msgs = new_messages(chat_id: hwm_scope, messages: normalize_messages(messages))
             return if new_msgs.empty?
 
             new_msgs.each do |msg|
@@ -71,22 +84,30 @@ module Legion
                                 mode:      :observe,
                                 owner_id:  owner_id,
                                 peer_name: peer_name,
-                                function:  'observe_message'
+                                live: true, source_persisted: true, source_namespace: 'graph',
+                                reader_key: reader[:reader_key], tenant_id: reader[:tenant_id],
+                                source_path: "/chats/#{URI.encode_uri_component(chat_id.to_s)}/messages/#{URI.encode_uri_component(msg[:id].to_s)}"
                               ))
             end
-            update_hwm_from_messages(chat_id: chat_id, messages: new_msgs)
+            update_hwm_from_messages(chat_id: hwm_scope, messages: new_msgs)
           end
 
           def publish_message(payload)
             Legion::Extensions::MicrosoftTeams::Transport::Messages::TeamsMessage.new.publish(payload)
           rescue StandardError => e
             handle_exception(e, level: :error, operation: 'ObservedChatPoller#publish_message')
+            raise
           end
 
           def normalize_messages(messages)
-            messages.map do |m|
+            messages.filter_map do |m|
+              next unless m['id'] && m['createdDateTime']
+              next if m['deletedDateTime'] || m['messageType'] != 'message'
+
               {
                 id:              m['id'],
+                raw_source:      m,
+                from:            { id: m.dig('from', 'user', 'id'), name: m.dig('from', 'user', 'displayName') },
                 createdDateTime: m['createdDateTime'],
                 text:            m.dig('body', 'content') || '',
                 from_id:         m.dig('from', 'user', 'id'),

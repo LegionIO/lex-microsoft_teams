@@ -53,6 +53,8 @@ module Legion
           # `ThrottleCircuit#set_hard_circuit`.
           MAX_DEFERRAL = 600.0
 
+          STATE_MONITOR = Monitor.new
+
           # Run `block` unless the actor is currently deferring after a
           # recent throttle. If a `Throttled` escapes the block, record the
           # deferral window and swallow it (the throttle has already been
@@ -84,7 +86,7 @@ module Legion
           # The instant before which the actor should not poll again, or nil
           # if no deferral is active. Thread-safe read.
           def throttled_until
-            throttle_monitor.synchronize { @throttled_until }
+            STATE_MONITOR.synchronize { @throttled_until }
           end
 
           # Seconds remaining in the current deferral window (0.0 if none /
@@ -103,7 +105,7 @@ module Legion
           def defer_for(seconds, now: Time.now)
             window = clamp_deferral(seconds)
             target = now + window
-            throttle_monitor.synchronize do
+            STATE_MONITOR.synchronize do
               @throttled_until = if @throttled_until.nil? || target > @throttled_until
                                    target
                                  else
@@ -117,7 +119,7 @@ module Legion
           # {#throttle_suppressed?} expires on its own once the clock passes
           # `throttled_until` — but exposed for tests and explicit resets.
           def reset_throttle_deferral
-            throttle_monitor.synchronize { @throttled_until = nil }
+            STATE_MONITOR.synchronize { @throttled_until = nil }
           end
 
           private
@@ -170,13 +172,6 @@ module Legion
               "[microsoft_teams][throttle_defer] #{actor_label}: " \
               "skipping run, #{format('%.1f', throttle_remaining(now: now))}s deferral remaining"
             )
-          end
-
-          def throttle_monitor
-            # `||=` is safe here: the first tick of an actor runs before any
-            # concurrent re-entry (the `Every` base guards re-entry with its
-            # own AtomicBoolean), so the monitor is initialised single-threaded.
-            @throttle_monitor ||= Monitor.new
           end
         end
       end

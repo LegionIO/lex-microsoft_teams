@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require 'legion/extensions/microsoft_teams/runners/channel_messages'
+
 module Legion
   module Extensions
     module MicrosoftTeams
@@ -10,7 +12,6 @@ module Legion
           def initialize(**opts)
             return unless enabled?
 
-            @channel_hwm = {}
             super
           end
 
@@ -22,14 +23,6 @@ module Legion
           def use_runner?     = false
           def check_subtask?  = false
           def generate_task?  = false
-
-          def memory_available?
-            defined?(Legion::Extensions::Agentic::Memory::Trace::Runners::Traces)
-          end
-
-          def memory_runner
-            @memory_runner ||= Object.new.extend(Legion::Extensions::Agentic::Memory::Trace::Runners::Traces)
-          end
 
           def enabled?
             settings.dig(:channel_poller, :enabled)
@@ -63,7 +56,7 @@ module Legion
 
           def fetch_joined_teams(token:)
             log.debug('ChannelPoller#fetch_joined_teams')
-            conn = graph_connection(token: token)
+            conn = graph_connection(token: token, refresh: true)
             response = conn.get('me/joinedTeams')
             response.body&.dig('value') || []
           rescue StandardError => e
@@ -89,8 +82,8 @@ module Legion
 
           def fetch_channels(team_id:, token:)
             log.debug("ChannelPoller#fetch_channels team_id=#{team_id}")
-            conn = graph_connection(token: token)
-            response = conn.get("teams/#{team_id}/channels")
+            conn = graph_connection(token: token, refresh: true)
+            response = conn.get("teams/#{URI.encode_uri_component(team_id.to_s)}/channels")
             response.body&.dig('value') || []
           rescue StandardError => e
             handle_exception(e, level: :error, operation: 'ChannelPoller#fetch_channels', team_id: team_id)
@@ -98,7 +91,7 @@ module Legion
           end
 
           def select_channels(channels)
-            return channels if channel_setting(:all_channels, false) == true
+            return channels if settings.dig(:channel_poller, :all_channels) == true
 
             general = channels.select { |c| c['displayName'] == 'General' }
             general.any? ? general : channels
@@ -109,31 +102,25 @@ module Legion
             channel_name = channel['displayName'] || channel_id
             log.debug("ChannelPoller#poll_channel team_id=#{team_id} channel_name=#{channel_name}")
 
-            conn     = graph_connection(token: token)
+            conn     = graph_connection(token: token, refresh: true)
             response = conn.get(
-              "teams/#{team_id}/channels/#{channel_id}/messages",
+              "teams/#{URI.encode_uri_component(team_id.to_s)}/channels/#{URI.encode_uri_component(channel_id.to_s)}/messages",
               { '$top' => 10, '$orderby' => 'lastModifiedDateTime desc' }
             )
             messages = response.body&.dig('value') || []
-
-            new_msgs = filter_new_messages(channel_id: channel_id, messages: messages)
+            new_msgs = messages.reject { |msg| msg['deletedDateTime'] }
             return if new_msgs.empty?
 
             log.info("#{team_name} / #{channel_name}: #{new_msgs.length} new message(s)")
             new_msgs.each do |msg|
               log_message(team_name: team_name, channel_name: channel_name, msg: msg)
-              store_channel_message_trace(team_name: team_name, channel_name: channel_name, msg: msg) if memory_available? && channel_traces_enabled?
             end
+            return unless channel_traces_enabled?
 
-            latest = new_msgs.filter_map { |m| m['createdDateTime'] }.max
-            @channel_hwm[channel_id] = latest if latest
-          end
-
-          def filter_new_messages(channel_id:, messages:)
-            hwm = @channel_hwm[channel_id]
-            return messages unless hwm
-
-            messages.select { |m| m['createdDateTime'].to_s > hwm }
+            result = Legion::Extensions::MicrosoftTeams::Runners::ChannelMessages.project_channel_messages(
+              token: token, team_id: team_id, channel_id: channel_id, messages: new_msgs
+            )
+            log.warn("ChannelPoller projection incomplete: #{result}") unless result[:success]
           end
 
           def log_message(team_name:, channel_name:, msg:)
@@ -160,22 +147,6 @@ module Legion
 
           def channel_traces_enabled?
             settings.dig(:channel_poller, :store_traces) == true
-          end
-
-          def store_channel_message_trace(team_name:, channel_name:, msg:)
-            log.debug("ChannelPoller#store_channel_message_trace team=#{team_name} channel=#{channel_name}")
-            sender = msg.dig('from', 'user', 'displayName') || 'Unknown'
-            content = (msg.dig('body', 'content') || '').gsub(/<[^>]+>/, '').strip
-            memory_runner.store_trace(
-              type:            :episodic,
-              content_payload: "#{sender} in #{team_name}/##{channel_name}: #{content}"[0, 5000],
-              domain_tags:     ['teams', 'channel', "team:#{team_name}", "channel:#{channel_name}", "sender:#{sender}"],
-              origin:          :direct_experience,
-              confidence:      0.7
-            )
-          rescue StandardError => e
-            handle_exception(e, level: :error, operation: 'ChannelPoller#store_channel_message_trace',
-                             team: team_name, channel: channel_name)
           end
         end
       end
